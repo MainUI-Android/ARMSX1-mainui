@@ -102,7 +102,7 @@ public final class BackendStateStore {
     }
 
     public static File file(File root, String game, int slot) {
-        if (slot < -1 || slot > 9 || game.isEmpty()) throw new IllegalArgumentException("No game or invalid slot");
+        if (slot < -1 || slot > 9 && slot != 99 || game.isEmpty()) throw new IllegalArgumentException("No game or invalid slot"); // 99: MainUI's resume state
         String key = MigrationBackup.digest(normalize(game).getBytes(StandardCharsets.UTF_8));
         return new File(new File(root, "states"), key + "-" + (slot == -1 ? "autosave" : slot) + ".psxlabstate");
     }

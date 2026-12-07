@@ -1247,7 +1247,7 @@ public class NativeApp {
 	 *  shutdown(). Call on a dedicated thread, after onNativeSurfaceChanged. */
 	public static boolean runVMThread(String path) { if (lab == null) { return false; } return lab.run(path);  }
 	public static long prepareVMRun() { if (lab == null) return 0L; synchronized (lab) { if (preparedRunToken != 0 || lab.active()) return 0L; return preparedRunToken = ++nextRunToken; } }
-	public static boolean runVMThreadForSession(String path, long token) { if (lab == null) return false; return lab.run(path, () -> token != 0 && token == preparedRunToken); }
+	public static boolean runVMThreadForSession(String path, long token) { if (lab == null) return false; return io.github.mainui.stateapi.Armsx1States.session(path, () -> lab.run(path, () -> token != 0 && token == preparedRunToken)); }
 	public static void releaseVMRun(long token) { if (lab != null) synchronized (lab) { if (preparedRunToken == token) preparedRunToken = 0; } }
 	public static void shutdownVMRun(long token) { if (lab != null) synchronized (lab) { if (preparedRunToken == token && token != 0) { preparedRunToken = 0; lab.stop(); } } }
 	public static void pause() { if (lab == null) { return; } lab.pause(true); return; }
