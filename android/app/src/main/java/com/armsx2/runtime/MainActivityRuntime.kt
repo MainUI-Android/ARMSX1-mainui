@@ -3678,7 +3678,7 @@ open class MainActivityRuntime : ComponentActivity() {
                         // written for. Keyed on the actual stuck condition instead, and it RETRIES:
                         // the native resume() only acts when the VM is exactly Paused and there is
                         // no retry anywhere, so a resume issued a moment too early is simply lost.
-                        val stuckPaused = !WindowImpl.frontendCovers &&
+                        val stuckPaused = !WindowImpl.frontendCovers && !io.github.mainui.stateapi.Armsx1States.holding.value &&
                             eState.value == EmuState.PAUSED &&
                             !WindowImpl.showLibrary.value &&
                             !com.armsx2.ui.touch.TouchControls.editMode.value

@@ -1,7 +1,11 @@
 package io.github.mainui.stateapi
 
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.runtime.mutableStateOf
 import com.armsx2.EmuState
 import com.armsx2.runtime.MainActivityRuntime
+import com.armsx2.ui.InGameOverlay
 import com.armsx2.ui.WindowImpl
 import com.armsx2.ui.touch.TouchControls
 import java.util.function.BooleanSupplier
@@ -22,8 +26,11 @@ object Armsx1States : MainUIStateApi.Emulator {
 
     /** This session boots a game (not the BIOS alone). */
     @Volatile private var hasGame = false
-    /** MainUI's pause took effect (not one ARMSX1 holds). */
-    @Volatile private var pausedByMainUi = false
+    /**
+     * MainUI's pause took effect (not one ARMSX1 holds). Read by MainActivityRuntime's stuck-pause
+     * backstop, which otherwise resumes a pause with no ARMSX1 menu over it.
+     */
+    val holding = mutableStateOf(false)
     /** ARMSX1's own pause is set aside for MainUI's save or load. */
     @Volatile private var lifted = false
 
@@ -31,13 +38,14 @@ object Armsx1States : MainUIStateApi.Emulator {
     @JvmStatic
     fun session(path: String?, run: BooleanSupplier): Boolean {
         hasGame = !path.isNullOrEmpty()
-        pausedByMainUi = false
+        holding.value = false
         lifted = false
         MainUIStateApi.attach(this)
         try {
             return run.asBoolean
         } finally {
             MainUIStateApi.detach(this)
+            holding.value = false
         }
     }
 
@@ -62,19 +70,25 @@ object Armsx1States : MainUIStateApi.Emulator {
     // The pause menu's pause, sound included.
     override fun pause(): Boolean {
         // (ARMSX1's own pause or menu holds it: kept, MainUI's resume leaves it.)
-        if (lifted || (!pausedByMainUi && held())) return true
-        pausedByMainUi = true
+        if (lifted || (!holding.value && held())) return true
+        holding.value = true
         MainActivityRuntime.pauseForOverlay()
         MainUIStateApi.await({ MainActivityRuntime.eState.value == EmuState.PAUSED }, 1000)
         return true
     }
 
     override fun resume() {
-        if (!pausedByMainUi) return
-        pausedByMainUi = false
-        // (A menu of ARMSX1's own opened since resumes the game itself when it closes.)
-        if (WindowImpl.frontendCovers || TouchControls.editMode.value) return
-        MainActivityRuntime.resume()
+        if (!holding.value) return
+        holding.value = false
+        if (WindowImpl.overlayVisible.value) {
+            // Opened under MainUI's pause, which began with nothing over the game: onPause's, as a
+            // screen of MainUI's came in front. Closed as its Resume closes it, resuming the game.
+            Handler(Looper.getMainLooper()).post { if (WindowImpl.overlayVisible.value) InGameOverlay.toggle() }
+        } else {
+            // (Another menu of ARMSX1's own opened since resumes the game itself when it closes.)
+            if (WindowImpl.frontendCovers || TouchControls.editMode.value) return
+            MainActivityRuntime.resume()
+        }
         // Landed before a pause can come after it: the pause would take PAUSED for ARMSX1's own.
         MainUIStateApi.await({ MainActivityRuntime.eState.value != EmuState.PAUSED }, 1000)
     }
