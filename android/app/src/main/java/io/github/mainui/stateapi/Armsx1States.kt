@@ -94,7 +94,7 @@ object Armsx1States : MainUIStateApi.Emulator {
     }
 
     override fun liftOwnPause(): Boolean {
-        if (pausedByMainUi || !held()) return false
+        if (holding.value || !held()) return false
         lifted = true
         return true
     }
