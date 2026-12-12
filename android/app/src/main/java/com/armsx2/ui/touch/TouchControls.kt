@@ -719,8 +719,8 @@ object TouchControls {
     /** Set the on-screen controls visibility mode (see [visibilityMode]). */
     fun setVisibilityMode(mode: Int) {
         visibilityMode.intValue = mode.coerceIn(0, 11)
-        // Reflect immediately: Never hides; any other mode shows.
-        visible.value = visibilityMode.intValue != 0
+        // Reflect immediately: Never hides; any other mode shows. On the second screen they stay.
+        visible.value = visibilityMode.intValue != 0 || com.armsx2.runtime.DualScreen.controlsOnSecondary.value
         interactionTick.intValue++
         persist()
     }
@@ -1093,7 +1093,16 @@ object TouchControls {
      *  Only in "Auto" mode (11) — when an auto-hide timeout is set (1..10) the
      *  timer owns hiding, and "Never" (0) is already hidden. Idempotent. */
     fun onControllerInputDetected() {
-        if (visibilityMode.intValue == 11 && visible.value) visible.value = false
+        val onSecond = com.armsx2.runtime.DualScreen.controlsOnSecondary.value
+        if (visible.value && hidesOnController(visibilityMode.intValue, onSecond)) visible.value = false
+    }
+
+    /** The controls just moved to the second screen: show them, whatever had hidden them on the
+     *  main one (a button pressed in the library, the timer, or "Never"). Loads first, since
+     *  loading "Never" hides them. */
+    fun onMovedToSecondScreen() {
+        ensureLoaded()
+        visible.value = true
     }
 
     /** Latched on by any pointer-down on the surface so a controller user
@@ -1103,6 +1112,17 @@ object TouchControls {
         noteTouchInteraction()
     }
 }
+
+/** Auto hides the controls so they stop covering the game. On a second screen they cover
+ *  nothing, and a dual-screen handheld's own buttons would hide them on the first press. */
+internal fun hidesOnController(mode: Int, onSecondScreen: Boolean): Boolean =
+    mode == 11 && !onSecondScreen
+
+/** Whether the pad is drawn. The hide settings are about not covering the game, so on a second
+ *  screen only [visible] counts (the in-game menu's switch): showing the controls there is what
+ *  that dual-screen mode was picked for, even on a device set to never show them over the game. */
+internal fun padShown(edit: Boolean, mode: Int, visible: Boolean, onSecondScreen: Boolean): Boolean =
+    edit || (visible && (mode != 0 || onSecondScreen))
 
 /** Stable id for a touch widget. The keycode is the canonical primary
  *  keycode the widget emits (digital buttons emit one code; the DPad +

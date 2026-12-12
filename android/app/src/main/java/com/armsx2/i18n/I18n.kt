@@ -700,6 +700,8 @@ val EN: Map<String, String> = mapOf(
     "customisation.animations" to "Animations",
     "customisation.holidays" to "Holiday looks",
     "customisation.windows" to "Windows",
+    "window.settingsTopBar" to "Settings top bar",
+    "window.settingsTopBar.desc" to "The bar along the top of Settings with the back button, the title, Search and Reset. Off hides it; B or the Back gesture still goes back.",
     "window.style" to "Window style",
     "window.solid" to "Solid",
     "window.seeThrough" to "See-through",
@@ -995,7 +997,7 @@ val EN: Map<String, String> = mapOf(
     "pad.macro.frequency.hold" to "Hold",
     "pad.macro.frequency.label" to "Frequency",
     "pad.macros.header" to "Macros (combo buttons: touch + physical)",
-    "pad.onScreenControls.description" to "On-screen touch buttons. Never = always hidden (for physical-controls devices; also hides the settings cog so nothing overlaps R1). 1–10s = auto-hide after that long without a touch. Auto = show on touch, hide when you use a controller.",
+    "pad.onScreenControls.description" to "On-screen touch buttons. Never = always hidden (for physical-controls devices; also hides the settings cog so nothing overlaps R1). 1–10s = auto-hide after that long without a touch. Auto = show on touch, hide when you use a controller. On a second screen the buttons always show.",
     "pad.multiTouch.description" to "How far from a button's center a touch still counts as a press, so you can hit two adjacent on-screen buttons at once. Higher = more reach (easier rolls and combos).",
     "pad.onScreenControls.label" to "On-screen controls",
     "pad.player1" to "Player 1",
@@ -1606,7 +1608,7 @@ val EN: Map<String, String> = mapOf(
     "setup.bigPicture.title" to "Start in Big Picture",
     "setup.bigPicture.detail" to "A full-screen game browser for a controller. Change it later in Settings.",
     "setup.dualScreen.title" to "Dual screen",
-    "setup.dualScreen.detail" to "Game on this screen, touch controls on the other. More choices in Settings.",
+    "setup.dualScreen.detail" to "Game on this screen, a dashboard with save, load and fast-forward on the other. More choices in Settings.",
     "setup.toggle.on" to "On",
     "setup.welcome.heading" to "Welcome to ARMSX1 setup!",
     "setup.button.next" to "Next",
@@ -1835,6 +1837,7 @@ val EN: Map<String, String> = mapOf(
     "renderer.hdPreset.2x" to "HD 2×",
     "renderer.hdPreset.3x" to "HD 3×",
     "renderer.hdPreset.4x" to "HD 4×",
+    "renderer.hdPreset.5x" to "HD 5×",
     "renderer.hdPreset.description" to
         "Sharpens 3D rendering, not original textures or videos. Higher settings cost more GPU " +
         "power; lower the preset if games slow down. Keeps your renderer and disables " +
