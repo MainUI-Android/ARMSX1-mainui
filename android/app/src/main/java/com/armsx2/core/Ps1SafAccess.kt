@@ -139,13 +139,25 @@ object Ps1SafAccess {
         // PSX Lab opens these single-file images through the granted descriptor with positional
         // reads, so launch them in place. Staging a 300-700 MB PBP into the cache on every launch
         // was the whole load delay on slower storage.
+        // A playlist whose boot disc is one of those (a CHD or PBP, often kept in another folder
+        // such as psx-data) launches that disc in place as well. Staging it copied the whole image
+        // into the cache before every launch of a multi-disc game.
+        if (com.armsx2.BuildConfig.PSXLAB_BACKEND && directExtension == "m3u") {
+            val resolver = context.contentResolver
+            val boot = runCatching {
+                Ps1SafText.playlistEntries(readSmallText(resolver, uri)).firstNotNullOfOrNull { entry ->
+                    runCatching { resolveReference(resolver, uri, entry) }.getOrNull()
+                }?.takeIf { Ps1SafText.extension(displayName(context, it)) in DIRECT_EXTENSIONS }
+            }.getOrNull()
+            if (boot != null) {
+                registerDirectSbi(context, boot.toString(), boot)
+                val discs = if (!discoverDiscs) emptyList()
+                    else runCatching { playlistDiscs(resolver, uri) }.getOrDefault(emptyList())
+                return Session(boot.toString(), discs = discs)
+            }
+        }
         if (com.armsx2.BuildConfig.PSXLAB_BACKEND && directExtension in DIRECT_EXTENSIONS) {
-            // Nothing is copied, so hand PSX Lab the image's SBI (LibCrypt PAL discs) directly.
-            runCatching { directSbi(context, uri, directName) }
-                .onFailure { println("@@ARMSX_SBI_SKIPPED@@ ${it.message}") }
-                .getOrNull()?.forEach { (disc, sbi) ->
-                    kr.co.iefriends.pcsx2.NativeApp.registerDiscSubchannel(pathOrUri, disc, sbi)
-                }
+            registerDirectSbi(context, pathOrUri, uri)
             // A game split into one PBP per disc still offers its sibling discs, as when staged.
             val discs = if (discoverDiscs && directExtension == "pbp") {
                 runCatching { discsForImage(context.contentResolver, uri, directName) }.getOrDefault(emptyList())
@@ -227,6 +239,15 @@ object Ps1SafAccess {
             }
     }
 
+    /** Nothing is copied for an image launched in place, so hand PSX Lab its SBI (LibCrypt PAL discs) directly. */
+    private fun registerDirectSbi(context: Context, launchPath: String, uri: Uri) {
+        runCatching { directSbi(context, uri, displayName(context, uri)) }
+            .onFailure { println("@@ARMSX_SBI_SKIPPED@@ ${it.message}") }
+            .getOrNull()?.forEach { (disc, sbi) ->
+                kr.co.iefriends.pcsx2.NativeApp.registerDiscSubchannel(launchPath, disc, sbi)
+            }
+    }
+
     /** Validated SBI bytes per disc index for an image launched in place. */
     private fun directSbi(context: Context, uri: Uri, name: String): Map<Int, ByteArray> {
         val resolver = context.contentResolver
@@ -294,7 +315,8 @@ object Ps1SafAccess {
                 ?: continue
             return materialize(resolver, sibling, requested, root, depth + 1, includeSbi, cancelled)
         }
-        throw IOException("No accessible disc from the selected playlist was found")
+        throw IOException("None of this playlist's discs could be opened (the first is ${entries.first()}). " +
+            "If they are in another folder, add that folder as a game folder in ARMSX1, then launch it again.")
     }
 
     private fun playlistDiscs(resolver: ContentResolver, playlistUri: Uri): List<Ps1Playlist.Disc> =
@@ -515,21 +537,66 @@ object Ps1SafAccess {
     ): Uri? {
         if (reference.startsWith("content://")) return Uri.parse(reference)
         val segments = Ps1SafText.relativeSegments(reference)
+        if (segments.last() == "..") return null
         var parent = parentDocumentUri(resolver, documentUri) ?: return null
         var children = if (siblings.isEmpty()) childDocuments(resolver, parent) else siblings
+        // A folder above every granted tree, known only by its document id: "../psx-data/…" from
+        // a playlist at the top of a picked folder. The walk goes on by id until it is back inside
+        // a folder the user granted, such as psx-data itself or a folder holding both.
+        var outside: String? = null
         segments.forEachIndexed { index, segment ->
-            if (segment == "..") {
-                parent = parentDocumentUri(resolver, parent) ?: return null
-                children = childDocuments(resolver, parent)
+            val last = index == segments.lastIndex
+            val above = outside
+            if (above != null) {
+                outside = if (segment == "..") Ps1SafText.parentDocumentId(above) ?: return null
+                    else Ps1SafText.childDocumentId(above, segment)
+            } else if (segment == "..") {
+                val up = parentDocumentUri(resolver, parent)
+                if (up != null) {
+                    parent = up
+                    children = childDocuments(resolver, parent)
+                    return@forEachIndexed
+                }
+                outside = Ps1SafText.parentDocumentId(DocumentsContract.getDocumentId(parent)) ?: return null
             } else {
                 val child = children[segment]
                     ?: children.entries.firstOrNull { it.key.equals(segment, ignoreCase = true) }?.value
                     ?: childByName(resolver, parent, segment, isParent = true)
                     ?: return null
-                if (index == segments.lastIndex) return child
+                if (last) return child
                 parent = child
                 children = childDocuments(resolver, parent)
+                return@forEachIndexed
             }
+            val inside = grantedDocument(resolver, parent.authority, outside!!)
+            if (inside == null) {
+                if (last) return null
+                return@forEachIndexed
+            }
+            if (last) return inside
+            parent = inside
+            children = childDocuments(resolver, parent)
+            outside = null
+        }
+        return null
+    }
+
+    /** [id] through the narrowest granted folder that holds it, if it exists there. */
+    private fun grantedDocument(resolver: ContentResolver, authority: String?, id: String): Uri? {
+        val grants = runCatching {
+            resolver.persistedUriPermissions.filter { permission ->
+                permission.isReadPermission && permission.uri.authority == authority &&
+                    DocumentsContract.isTreeUri(permission.uri)
+            }.sortedByDescending { DocumentsContract.getTreeDocumentId(it.uri).length }
+        }.getOrDefault(emptyList())
+        for (permission in grants) {
+            val inside = Ps1SafText.insideTree(DocumentsContract.getTreeDocumentId(permission.uri), id) ?: continue
+            val document = DocumentsContract.buildDocumentUriUsingTree(permission.uri, inside)
+            val exists = runCatching {
+                resolver.query(document, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
+                    ?.use { it.moveToFirst() } ?: false
+            }.getOrDefault(false)
+            if (exists) return document
         }
         return null
     }
