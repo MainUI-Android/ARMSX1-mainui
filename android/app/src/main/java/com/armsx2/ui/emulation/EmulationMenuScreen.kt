@@ -1297,6 +1297,9 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
             onMultiplier = { multiple -> editPs1 { it.copy(presentationMultiplier = multiple) } },
         )
     }
+    MenuOrderItem("Stereo3dSettings.item") {
+        com.armsx2.ui.settings.Stereo3dSettings(ps1) { change -> editPs1(change) }
+    }
     if (com.armsx2.BuildConfig.PACING_DIAGNOSTICS) {
         MenuOrderItem("PacingDiagnosticSection.item") {
             com.armsx2.ui.settings.PacingDiagnosticSection()
@@ -1411,7 +1414,7 @@ private fun PerformancePane(state: EmulationMenuUiState, viewModel: EmulationMen
         )
     }
     MenuOrderItem("FrameGeneration.item") {
-        com.armsx2.ui.settings.FrameGenerationSetting(ps1) { enabled ->
+        com.armsx2.ui.settings.FrameGenerationSetting(ps1, { m -> editPs1 { it.copy(frameGenerationMultiplier = m) } }) { enabled ->
             editPs1 { it.copy(frameGeneration = enabled) }
         }
     }
@@ -1579,6 +1582,20 @@ private fun PerformancePane(state: EmulationMenuUiState, viewModel: EmulationMen
     // Cached vs Interpreter — which is on Settings › Emulation, written to settings.toml [cpu].
     MenuOrderItem("SectionCard.tab.overlay") {
         SectionCard(str("tab.overlay")) {
+            // Where the stats block sits. Auto keeps it top right but moves it to the top centre
+            // while the on-screen controls are up (they own that corner); the rest pin it.
+            run {
+                val labels = listOf("Auto", "Top left", "Top centre", "Top right")
+                val index = settings.osdPosition.coerceIn(0, labels.lastIndex)
+                MenuOrderItem("MenuCycleRow.overlay.position") {
+                    MenuCycleRow("Position", labels[index],
+                        notDefault = settings.osdPosition != HostStock.osdPosition) { step ->
+                        val next = ((index + step) % labels.size + labels.size) % labels.size
+                        viewModel.updateSettings { it.copy(osdPosition = next) }
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
             MenuOrderItem("MenuSwitchRow.overlay.toggle.fps") {
                 MenuSwitchRow(str("overlay.toggle.fps"), settings.osdShowFps, notDefault = settings.osdShowFps != HostStock.osdShowFps) { value ->
                     viewModel.updateSettings { it.copy(osdShowFps = value) }

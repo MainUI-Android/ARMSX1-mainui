@@ -30,7 +30,7 @@ class Ps1PerformanceSettingsTest {
             threadedHardwareBackend = true,
             softwareGpuThread = false, softwareReadbacks = true, shaderPrecompile = "Enabled",
             texturePreload = true, displayAspectCustom = 1.5f, cpuOverclock = 200,
-            frameGeneration = true)
+            frameGeneration = true, frameGenerationMultiplier = 3)
         assertEquals(s, parse(serialize(s)))
     }
     @Test fun performanceOptionsParticipateInSparsePerGameOverrides() {
@@ -75,6 +75,20 @@ class Ps1PerformanceSettingsTest {
         assertFalse(parse("[video]\nframe_generation=maybe").frameGeneration)
         assertTrue("video.frame_generation" in Ps1SettingsStore.PER_GAME_KEYS)
         assertTrue(serialize(Ps1Settings()).contains("frame_generation = false"))
+    }
+    @Test fun frameGenerationMultiplierDefaultsToEveryRefresh() {
+        assertEquals(0, Ps1Settings().frameGenerationMultiplier)
+        assertEquals(4, parse("[video]\nframe_generation_multiplier=4").frameGenerationMultiplier)
+        for (bad in listOf("1", "9", "-2", "max")) assertEquals(0, parse("[video]\nframe_generation_multiplier=$bad").frameGenerationMultiplier)
+        assertTrue("video.frame_generation_multiplier" in Ps1SettingsStore.PER_GAME_KEYS)
+    }
+    @Test fun stereoOutputIsOffByDefaultAndSurvivesARoundTrip() {
+        assertEquals("off", Ps1Settings().stereoLayout)
+        val s = parse(serialize(Ps1Settings(stereoLayout = "full", stereoStrength = 75, stereoPopOut = 20)))
+        assertEquals("full", s.stereoLayout); assertEquals(75, s.stereoStrength); assertEquals(20, s.stereoPopOut)
+        val bad = parse("[video]\nstereo_layout=\"round\"\nstereo_strength=900\nstereo_pop_out=-4")
+        assertEquals("off", bad.stereoLayout); assertEquals(100, bad.stereoStrength); assertEquals(0, bad.stereoPopOut)
+        assertTrue(Ps1SettingsStore.PER_GAME_KEYS.containsAll(listOf("video.stereo_layout", "video.stereo_strength", "video.stereo_pop_out")))
     }
     @Test fun explicitDisabledHardwareWorkerSurvivesRoundTrip() {
         val s = parse("[video]\nthreaded_hardware_backend=false\noptimal_frame_pacing=false")

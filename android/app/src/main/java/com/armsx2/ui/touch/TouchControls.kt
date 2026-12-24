@@ -608,7 +608,11 @@ object TouchControls {
         floatingStick.value = MainActivityRuntime.prefs.getBoolean(KEY_FLOATING_STICK, false)
         fullHalfSticks.value = MainActivityRuntime.prefs.getBoolean(KEY_FULL_HALF_STICKS, false)
         gridSnap.value = MainActivityRuntime.prefs.getBoolean(KEY_GRID_SNAP, false)
-        visibilityMode.intValue = MainActivityRuntime.prefs.getInt(KEY_VIS_MODE, 11).coerceIn(0, 11)
+        // A TV (Fire TV, Android TV) has no touchscreen, so the pad would only cover the picture:
+        // there it starts at Never until the player picks a mode. Phones keep Auto.
+        val touchscreen = MainActivityRuntime.instance?.packageManager
+            ?.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN) ?: true
+        visibilityMode.intValue = MainActivityRuntime.prefs.getInt(KEY_VIS_MODE, if (touchscreen) 11 else 0).coerceIn(0, 11)
         if (visibilityMode.intValue == 0) visible.value = false
         // #357: show/hide became tap-to-reveal (inverted). Seed the new pref from the old one so
         // anyone who had the button hidden keeps it hidden — now as tap-to-reveal, which still
@@ -755,14 +759,14 @@ object TouchControls {
         // stale after Close Game, so a Global-Default edit from the main menu
         // would silently write into the LAST-PLAYED game's per-serial key.
         if (gameIsRunning() && !editingProfile.value) {
-            val key = runningGameKey()
-            if (key != null) {
+            val keys = gameWriteKeys()
+            if (keys.isNotEmpty()) {
+                val json = activeLayout.value.toJson().toString()
                 MainActivityRuntime.prefs.edit {
-                    putString(
-                        orient(KEY_LAYOUT_GAME_PREFIX + key),
-                        activeLayout.value.toJson().toString(),
-                    )
-                    putString(KEY_SOURCE_GAME_PREFIX + key, "custom")
+                    for (key in keys) {
+                        putString(orient(KEY_LAYOUT_GAME_PREFIX + key), json)
+                        putString(KEY_SOURCE_GAME_PREFIX + key, "custom")
+                    }
                 }
             } else {
                 return false // Keep the editor open; never silently overwrite Default.
@@ -818,10 +822,13 @@ object TouchControls {
 
     private fun bindProfileForRunningGame(name: String) {
         if (!gameIsRunning()) return
-        val key = runningGameKey() ?: return
+        val keys = gameWriteKeys()
+        if (keys.isEmpty()) return
         MainActivityRuntime.prefs.edit {
-            putString(KEY_ACTIVE_GAME_PREFIX + key, name)
-            putString(KEY_SOURCE_GAME_PREFIX + key, "profile")
+            for (key in keys) {
+                putString(KEY_ACTIVE_GAME_PREFIX + key, name)
+                putString(KEY_SOURCE_GAME_PREFIX + key, "profile")
+            }
         }
     }
 
@@ -857,7 +864,10 @@ object TouchControls {
      *  game was launched (library card, raw path, file picker, external). Empty
      *  string from native = no disc loaded. */
     private fun coreSerial(): String? =
-        runCatching { NativeApp.getGameSerial() }.getOrNull()?.takeIf { it.isNotEmpty() }
+        TouchLayoutIdentity.coreSerial(runCatching { NativeApp.getGameSerial() }.getOrNull())
+
+    /** The disc serial once the core has read it, for the overlay's boot-time re-apply. */
+    internal fun coreSerialOrNull(): String? = coreSerial()
 
     /** Serial of the game currently running. Source order:
      *   1. launch-time GameInfo.serial (set before the VM starts) — lets per-game
@@ -876,9 +886,26 @@ object TouchControls {
         hint,
     )
 
-    private fun runningGameKey(hint: String? = null): String? = runningSerial(hint)
-        ?: runCatching { NativeApp.getGameCRC() }.getOrNull()?.trim()?.uppercase()
+    private fun runningGameKey(hint: String? = null): String? = runningSerial(hint) ?: crcKey()
+
+    private fun crcKey(): String? =
+        runCatching { NativeApp.getGameCRC() }.getOrNull()?.trim()?.uppercase()
             ?.takeIf { it.isNotEmpty() && it != "00000000" }?.let { "crc.$it" }
+
+    /** Where a game's touch state is saved: its primary identity, plus the library's settings
+     *  key, which is known from the first frame (before the core has read the disc). */
+    private fun gameWriteKeys(): List<String> = TouchLayoutIdentity.candidates(
+        runningGameKey(), MainActivityRuntime.currentGame.value?.settingsKey)
+
+    /** Where a game's touch state is loaded from: the first identity that has any. */
+    private fun gameReadKey(hint: String?): String? = TouchLayoutIdentity.pick(
+        TouchLayoutIdentity.candidates(runningGameKey(hint), MainActivityRuntime.currentGame.value?.settingsKey,
+            coreSerial(), crcKey()),
+    ) { key ->
+        val prefs = MainActivityRuntime.prefs
+        prefs.contains(KEY_ACTIVE_GAME_PREFIX + key) || prefs.contains(KEY_SOURCE_GAME_PREFIX + key) ||
+            prefs.contains(KEY_LAYOUT_GAME_PREFIX + key) || prefs.contains(KEY_LAYOUT_GAME_PREFIX + key + ".portrait")
+    }
 
     // ---- Per-game tier + portable inputprofiles/ folder ----
 
@@ -887,7 +914,7 @@ object TouchControls {
     fun applyForSerial(serial: String?) {
         // Use EXACTLY the save path's resolution. The menu may supply a filename for a
         // CHD whose serial was unknown at scan time, while Save already used the core ID.
-        val key = runningGameKey(serial)
+        val key = gameReadKey(serial)
         val raw = key?.let { readGameLayoutJson(KEY_LAYOUT_GAME_PREFIX + it) }
         val custom = raw?.let { runCatching { TouchLayout.fromJson(JSONObject(it)) }.getOrNull() }
         val name = key?.let { MainActivityRuntime.prefs.getString(KEY_ACTIVE_GAME_PREFIX + it, null) }
@@ -924,7 +951,8 @@ object TouchControls {
      *  game — so resolving a serial there would wrongly delete that game's
      *  custom layout. */
     fun clearGameLayoutIfRunning() {
-        if (gameIsRunning()) clearGameLayout(runningGameKey())
+        if (gameIsRunning()) TouchLayoutIdentity.candidates(runningGameKey(),
+            MainActivityRuntime.currentGame.value?.settingsKey, coreSerial(), crcKey()).forEach(::clearGameLayout)
     }
 
     /** `<DataRoot>/inputprofiles/` (native creates it on init). Null when no
