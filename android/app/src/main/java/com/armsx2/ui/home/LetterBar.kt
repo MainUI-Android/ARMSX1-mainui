@@ -36,9 +36,8 @@ import java.text.Normalizer
 /** Where each letter starts in a title-sorted library. Entry 0 is "#": digits, symbols, other scripts. */
 internal object LetterIndex {
     const val LETTERS = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    /** Fewer games than this fit on a screen or two, where the bar only takes room from the covers. */
-    const val MIN_GAMES = 20
-    private const val MIN_LETTERS = 3
+    /** With one letter there is nowhere to jump to. */
+    private const val MIN_LETTERS = 2
 
     fun slotOf(title: String): Int {
         val first = title.trimStart().firstOrNull() ?: return 0
@@ -46,11 +45,10 @@ internal object LetterIndex {
         return if (plain in 'A'..'Z') plain - 'A' + 1 else 0
     }
 
-    /** The first game per letter, or -1. Empty when the bar would not help. */
-    fun build(sortedTitles: List<String>): List<Int> {
-        if (sortedTitles.size < MIN_GAMES) return emptyList()
+    /** The first game per letter once [titles] are in title order, or -1. Empty when the bar would not help. */
+    fun build(titles: List<String>): List<Int> {
         val starts = IntArray(LETTERS.length) { -1 }
-        sortedTitles.forEachIndexed { index, title -> slotOf(title).let { if (starts[it] < 0) starts[it] = index } }
+        titles.map { it.lowercase() }.sorted().forEachIndexed { index, title -> slotOf(title).let { if (starts[it] < 0) starts[it] = index } }
         return if (starts.count { it >= 0 } < MIN_LETTERS) emptyList() else starts.toList()
     }
 
@@ -60,6 +58,10 @@ internal object LetterIndex {
         return (wanted..starts.lastIndex).firstOrNull { starts[it] >= 0 }
             ?: (wanted downTo 0).first { starts[it] >= 0 }
     }
+
+    /** The next letter's first game. Back goes to the first game of [game]'s own letter, then the one before. */
+    fun step(starts: List<Int>, game: Int, forward: Boolean): Int? =
+        if (forward) starts.filter { it > game }.minOrNull() else starts.filter { it in 0 until game }.maxOrNull()
 
     fun slotAt(y: Float, height: Float): Int =
         if (height <= 0f) 0 else (y / height * LETTERS.length).toInt().coerceIn(LETTERS.indices)
@@ -74,7 +76,7 @@ internal object LetterIndex {
 
 internal val LetterBarWidth = 26.dp
 
-/** Tap or drag to jump. [current] is the slot now at the top of the library. */
+/** Tap or drag to jump. [current] is the slot now at the top of the library, or -1. */
 @Composable
 internal fun LetterBar(
     starts: List<Int>,

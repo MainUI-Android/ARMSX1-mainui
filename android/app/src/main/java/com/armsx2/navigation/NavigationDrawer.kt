@@ -181,6 +181,17 @@ private fun DrawerContent(selected: AppRoute, onNavigate: (AppRoute) -> Unit, on
             withFrameNanos {}
         }
     }
+    val scroll = rememberScrollState()
+    // The first row brings the whole header back with it. Rows only scroll in with a little room
+    // around them, less than the logo and heading above this one need.
+    val onFirstRow = controllerNav.isSelected("drawer.Home")
+    LaunchedEffect(onFirstRow) {
+        if (onFirstRow) {
+            // After the row's own scroll has begun, so that this one takes over from it.
+            withFrameNanos {}
+            scroll.animateScrollTo(0)
+        }
+    }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val context = LocalContext.current
     // Exit moved here from the library overflow menu; it keeps its confirmation, which is the whole
@@ -252,7 +263,7 @@ private fun DrawerContent(selected: AppRoute, onNavigate: (AppRoute) -> Unit, on
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scroll)
             .windowInsetsPadding(
                 WindowInsets.safeDrawing.only(
                     if (isLandscape) WindowInsetsSides.Bottom else WindowInsetsSides.Vertical,
@@ -323,8 +334,12 @@ private fun DrawerRow(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
+    // The fill moves with the pad's outline, as on the settings tiles; with nothing highlighted
+    // (touch) it marks the screen that is open.
+    val nav = com.armsx2.ui.settings.SettingsControllerNav
+    val filled = if (nav.hasSelection()) nav.isSelected(controllerId) else selected
     val contentColor = when {
-        selected -> MaterialTheme.colorScheme.onPrimaryContainer
+        filled -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
     Surface(
@@ -332,7 +347,7 @@ private fun DrawerRow(
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
             .controllerFocusable(controllerId, RoundedCornerShape(18.dp), onConfirm = onClick, layer = "drawer"),
         shape = RoundedCornerShape(18.dp),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        color = if (filled) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),

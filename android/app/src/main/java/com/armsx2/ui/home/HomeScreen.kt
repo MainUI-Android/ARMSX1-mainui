@@ -32,8 +32,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
@@ -46,8 +44,6 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -76,7 +72,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -186,7 +181,7 @@ fun HomeScreen(
         com.armsx2.data.library.GameCollections.select(null)
         expandedCollectionId = if (expandedCollectionId == id) null else id
     }
-    LaunchedEffect(collections, collectionId) { viewModel.collectionsChanged() }
+    LaunchedEffect(collections, collectionId) { viewModel.collectionsChanged(collectionId) }
     val state = viewModel.state.value
     val directories = MainActivityRuntime.romsDirs.value
     val nativeReady = MainActivityRuntime.nativeReady.value
@@ -196,6 +191,8 @@ fun HomeScreen(
     var overflowMenu by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
     var menuGame by remember { mutableStateOf<GameInfo?>(null) }
+    var menuRow by remember { mutableStateOf(CoverRow.Library) }
+    fun openGameMenu(game: GameInfo, row: CoverRow) { menuRow = row; menuGame = game }
     // Add to Home Screen fetches the cover first (normally from the library's image cache), so
     // it runs as a coroutine rather than on the click.
     val shortcutScope = rememberCoroutineScope()
@@ -215,7 +212,7 @@ fun HomeScreen(
                 })
                 members.forEach { game ->
                     add(HomeFolderEntry("${item.id}/${game.uri}", game.displayTitle(EnglishTitles.enabled.value),
-                        game = game, edit = { menuGame = game }) { viewModel.launch(game) })
+                        game = game, edit = { openGameMenu(game, CoverRow.Folder) }) { viewModel.launch(game) })
                 }
             }
         }
@@ -286,7 +283,9 @@ fun HomeScreen(
     val currentOpenMenu by rememberUpdatedState(onOpenMenu)
     DisposableEffect(viewModel) {
         HomeInputController.bind(viewModel) { currentOpenMenu() }
-        HomeInputController.setGameMenu { menuGame = it }
+        HomeInputController.setGameMenu {
+            openGameMenu(it, if (HomeInputController.zone.value == HomeZone.Recents) CoverRow.Recent else CoverRow.Library)
+        }
         onDispose { HomeInputController.unbind(viewModel) }
     }
 
@@ -389,11 +388,11 @@ fun HomeScreen(
             // only the very first cover can step up into the Recents row.
             val cutout = WindowInsets.displayCutout.asPaddingValues()
             val ld = LocalLayoutDirection.current
-            // A-Z jump bar. Only a title-sorted list has its letters in order.
+            // A-Z jump bar. It stays in every sort order (L1 changes it); picking a letter sorts by title.
             val showLetterBar = LibraryChromePreferences.showLetterBar.value
             val forceEnglish = EnglishTitles.enabled.value
-            val letterStarts = remember(state.visibleGames, state.sort, state.query, showLetterBar, forceEnglish) {
-                if (!showLetterBar || state.sort != HomeSort.Title || state.query.isNotBlank()) emptyList()
+            val letterStarts = remember(state.visibleGames, state.query, showLetterBar, forceEnglish) {
+                if (!showLetterBar || state.query.isNotBlank()) emptyList()
                 else LetterIndex.build(state.visibleGames.map { it.sortKey(forceEnglish) })
             }
             // Kept clear of the covers, so it never hides one.
@@ -411,7 +410,33 @@ fun HomeScreen(
             }
             LaunchedEffect(estimatedColumns) { HomeInputController.setColumnCount(estimatedColumns) }
 
-            val gridState = rememberLazyGridState()
+            // The Recently-Played games shown above the grid (empty while searching);
+            // register them so the controller's Recents zone can launch them.
+            val shownRecents = if (showRecents && state.recentGames.isNotEmpty() && state.query.isBlank()) {
+                state.recentGames.take(10)
+            } else {
+                emptyList()
+            }
+            val allGamesHeaderShown = shownRecents.isNotEmpty() &&
+                state.initialized && state.visibleGames.isNotEmpty()
+            val toolbarBottom = ToolbarPositionPreferences.atBottom.value
+            val leadingItems = HomeScrollPolicy.leadingItems(toolbarBottom,
+                state.initialized && showSearch, state.initialized && showCollections,
+                shownRecents.isNotEmpty(), allGamesHeaderShown)
+            // Launching a game, or opening a page such as a game's settings, takes this screen down.
+            // Come back to where the list was.
+            val gridState = rememberLazyGridState(
+                HomeScrollPolicy.restoredIndex(viewModel.scrollItem, viewModel.scrollLeadingItems, leadingItems),
+                viewModel.scrollOffset,
+            )
+            val currentLeadingItems by rememberUpdatedState(leadingItems)
+            DisposableEffect(gridState) {
+                onDispose {
+                    viewModel.scrollItem = gridState.firstVisibleItemIndex
+                    viewModel.scrollOffset = gridState.firstVisibleItemScrollOffset
+                    viewModel.scrollLeadingItems = currentLeadingItems
+                }
+            }
             // A new query is a new result set. Keeping the previous lazy-grid position can land
             // halfway through that set and hide the strongest matches above the keyboard.
             LaunchedEffect(state.query) {
@@ -431,13 +456,6 @@ fun HomeScreen(
                     }
                 }
             }
-            // The Recently-Played games shown above the grid (empty while searching);
-            // register them so the controller's Recents zone can launch them.
-            val shownRecents = if (showRecents && state.recentGames.isNotEmpty() && state.query.isBlank()) {
-                state.recentGames.take(10)
-            } else {
-                emptyList()
-            }
             LaunchedEffect(shownRecents) {
                 HomeInputController.setClearRecentsAction { showClearRecentsConfirm = true }
                 HomeInputController.setRecents(shownRecents.size) { i ->
@@ -452,12 +470,6 @@ fun HomeScreen(
             // (grid, list). Only scroll when it is clipped/off-screen so paging through a
             // visible screenful doesn't jitter. (Previously this only ran while searching,
             // so normal browsing never followed the selector.)
-            val allGamesHeaderShown = shownRecents.isNotEmpty() &&
-                state.initialized && state.visibleGames.isNotEmpty()
-            val toolbarBottom = ToolbarPositionPreferences.atBottom.value
-            val leadingItems = HomeScrollPolicy.leadingItems(toolbarBottom,
-                state.initialized && showSearch, state.initialized && showCollections,
-                shownRecents.isNotEmpty(), allGamesHeaderShown)
             val coverStyle = CoverArtStyle.use3d.value
             val coverGeneration = com.armsx2.CoverCatalogue.version.intValue
             val customVersion = CustomCovers.version.value
@@ -551,8 +563,8 @@ fun HomeScreen(
             // at the bottom it's a pinned bar (identical rounded-pill shape). The grid
             // reserves the matching inset so nothing hides behind whichever edge it's on.
             LaunchedEffect(toolbarBottom) { HomeInputController.setToolbarAtBottom(toolbarBottom) }
-            val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-            val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+            val statusBarTop = com.armsx2.ui.common.pageStatusBars().asPaddingValues().calculateTopPadding()
+            val navBarBottom = com.armsx2.ui.common.pageNavigationBars().asPaddingValues().calculateBottomPadding()
             val libraryToolbar: @Composable (Boolean) -> Unit = { bottomEdge ->
                 val leadingAction: () -> Unit = if (activeCollection != null) {
                     { HomeInputController.returnToLibrary(); Unit }
@@ -739,8 +751,10 @@ fun HomeScreen(
                             }
                             LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 itemsIndexed(folderEntries, key = { _, item -> item.key }) { i, item ->
-                                    if (item.game != null) RecentGameCard(item.game, focused && index == i,
-                                        onClick = item.action, onDetails = { item.edit?.invoke() })
+                                    if (item.game != null) CompositionLocalProvider(LocalCoverRow provides CoverRow.Folder) {
+                                        RecentGameCard(item.game, focused && index == i,
+                                            onClick = item.action, onDetails = { item.edit?.invoke() })
+                                    }
                                     else CollectionHomeTile(focused && index == i, label = item.label,
                                         onEdit = item.edit, glyph = item.glyph, expanded = item.expanded,
                                         artworkKey = item.key,
@@ -795,14 +809,14 @@ fun HomeScreen(
                             if (state.layout == LibraryLayout.Shelf) {
                                 // Same frosted-glass plank as All Games (bagas: one
                                 // shelf design everywhere).
-                                GameShelf(
+                                CompositionLocalProvider(LocalCoverRow provides CoverRow.Recent) { GameShelf(
                                     games = shownRecents,
                                     shelfRes = R.drawable.shelf_frosted,
                                     coverWidth = ((if (compact) 84f else 100f) * coverScale).dp,
                                     scroll = true,
                                     selectedIndex = recentSel,
                                     onLaunch = { viewModel.launch(it) },
-                                    onDetails = { menuGame = it },
+                                    onDetails = { openGameMenu(it, CoverRow.Recent) },
                                     modifier = Modifier.layout { measurable, constraints ->
                                         val edge = 8.dp.roundToPx()
                                         val placeable = measurable.measure(
@@ -813,7 +827,7 @@ fun HomeScreen(
                                         )
                                         layout(constraints.maxWidth, placeable.height) { placeable.placeRelative(-edge, 0) }
                                     },
-                                )
+                                ) }
                             } else {
                                 val recentsRowState = rememberLazyListState()
                                 LaunchedEffect(recentSel) {
@@ -839,12 +853,14 @@ fun HomeScreen(
                                     contentPadding = PaddingValues(horizontal = 8.dp),
                                 ) {
                                     itemsIndexed(shownRecents, key = { _, g -> g.uri.toString() }) { index, game ->
-                                        RecentGameCard(
-                                            game = game,
-                                            selected = index == recentSel,
-                                            onClick = { viewModel.launch(game) },
-                                            onDetails = { menuGame = game },
-                                        )
+                                        CompositionLocalProvider(LocalCoverRow provides CoverRow.Recent) {
+                                            RecentGameCard(
+                                                game = game,
+                                                selected = index == recentSel,
+                                                onClick = { viewModel.launch(game) },
+                                                onDetails = { openGameMenu(game, CoverRow.Recent) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -891,8 +907,11 @@ fun HomeScreen(
                             slotsPerRow = perShelf,
                             selectedIndex = if (gridFocus) state.selectedIndex else -1,
                             startIndex = rowIndex * perShelf,
-                            onLaunch = { viewModel.launch(it) },
-                            onDetails = { menuGame = it },
+                            onLaunch = {
+                                viewModel.setSelection(state.visibleGames.indexOf(it))
+                                viewModel.launch(it)
+                            },
+                            onDetails = { openGameMenu(it, CoverRow.Library) },
                             // Bleed past the grid's 8dp side padding so the glass shelf
                             // reaches both screen edges instead of floating inset.
                             modifier = Modifier.layout { measurable, constraints ->
@@ -919,14 +938,14 @@ fun HomeScreen(
                                 selected = gridFocus && index == state.selectedIndex,
                                 onSelect = { viewModel.setSelection(index) },
                                 onLaunch = { viewModel.launch(game) },
-                                onDetails = { menuGame = game },
+                                onDetails = { openGameMenu(game, CoverRow.Library) },
                             )
                         } else {
                             GameListCard(
                                 game = game,
                                 selected = gridFocus && index == state.selectedIndex,
                                 onClick = { viewModel.setSelection(index); viewModel.launch(game) },
-                                onDetails = { menuGame = game },
+                                onDetails = { openGameMenu(game, CoverRow.Library) },
                             )
                         }
                     }
@@ -935,14 +954,32 @@ fun HomeScreen(
 
             if (letterStarts.isNotEmpty()) {
                 val gamesPerItem = if (state.layout == LibraryLayout.Shelf) estimatedColumns.coerceAtLeast(1) else 1
-                val current by remember(gridState, state.visibleGames, leadingItems, gamesPerItem, forceEnglish) {
+                val byTitle = state.sort == HomeSort.Title
+                val current by remember(gridState, state.visibleGames, byTitle, leadingItems, gamesPerItem, forceEnglish) {
                     derivedStateOf {
+                        // Out of order, the top game's letter says nothing about the position.
+                        if (!byTitle) return@derivedStateOf -1
+                        // With a controller the selector is the position: a short list cannot scroll its
+                        // last letters to the top.
+                        if (HomeInputController.userNavigated && HomeInputController.zone.value == HomeZone.Grid)
+                            viewModel.selectedGame()?.let { return@derivedStateOf LetterIndex.slotOf(it.sortKey(forceEnglish)) }
                         val first = (gridState.firstVisibleItemIndex - leadingItems).coerceAtLeast(0) * gamesPerItem
                         state.visibleGames.getOrNull(first)?.let { LetterIndex.slotOf(it.sortKey(forceEnglish)) } ?: 0
                     }
                 }
-                val barScope = rememberCoroutineScope()
                 val topInset = with(density) { statusBarTop.roundToPx() }
+                // Scrolled from an effect, so a jump that also re-sorts runs on the re-sorted grid.
+                // An array is equal only to itself: picking the same letter again jumps again.
+                var jump by remember { mutableStateOf<IntArray?>(null) }
+                DisposableEffect(Unit) {
+                    HomeInputController.setLetterScroll { jump = intArrayOf(it) }
+                    onDispose { HomeInputController.setLetterScroll(null) }
+                }
+                LaunchedEffect(jump) {
+                    val game = jump?.first() ?: return@LaunchedEffect
+                    gridState.scrollToItem(HomeScrollPolicy.targetIndex(game, leadingItems, gamesPerItem),
+                        if (toolbarBottom) 0 else -topInset)
+                }
                 LetterBar(
                     starts = letterStarts,
                     current = current,
@@ -953,12 +990,10 @@ fun HomeScreen(
                         end = 2.dp + cutout.calculateEndPadding(ld),
                     ),
                 ) { game ->
+                    if (viewModel.state.value.sort != HomeSort.Title) viewModel.setSort(HomeSort.Title)
                     // The controller carries on from the letter that was picked.
                     viewModel.setSelection(game)
-                    barScope.launch {
-                        gridState.scrollToItem(HomeScrollPolicy.targetIndex(game, leadingItems, gamesPerItem),
-                            if (toolbarBottom) 0 else -topInset)
-                    }
+                    jump = intArrayOf(game)
                 }
             }
 
@@ -1010,48 +1045,38 @@ fun HomeScreen(
         val menuCRC by androidx.compose.runtime.produceState<String?>(initialValue = null, game.uri) {
             value = com.armsx2.DiscIdentity.resolve(game.uri, game.serial) ?: ""
         }
-        ModalBottomSheet(onDismissRequest = { menuGame = null }) {
-            Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 8.dp, end = 8.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+        // Serial and CRC — the two halves of a <SERIAL>_<CRC>.pnach filename.
+        val identity = buildList {
+            game.serial?.takeIf { it.isNotBlank() }?.let(::add)
+            add("CRC " + when (menuCRC) {
+                null -> "…"   // still identifying
+                "" -> "-"     // identified as unknown
+                else -> menuCRC
+            })
+        }.joinToString("  ·  ")
+        CompositionLocalProvider(LocalCustomCoverMap provides customCoverMap) {
+            GameMenuOverlay(
+                title = game.displayTitle(EnglishTitles.enabled.value),
+                identity = identity,
+                coverKey = CoverSpots.key(menuRow, game.uri.toString()),
+                onDismissed = { menuGame = null },
+                cover = { GameCover(game, it, size = 500, inLibrary = false) },
             ) {
-                Text(
-                    game.displayTitle(EnglishTitles.enabled.value),
-                    style = MaterialTheme.typography.titleLarge,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                )
-                // Serial and CRC — the two halves of a <SERIAL>_<CRC>.pnach filename.
-                val identity = buildList {
-                    game.serial?.takeIf { it.isNotBlank() }?.let(::add)
-                    add("CRC " + when (menuCRC) {
-                        null -> "…"   // still identifying
-                        "" -> "-"     // identified as unknown
-                        else -> menuCRC
-                    })
-                }.joinToString("  ·  ")
-                Text(
-                    identity,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                )
-                GameMenuAction("▶", str("action.play")) {
+                GameMenuAction(0, "▶", str("action.play")) {
                     menuGame = null
                     viewModel.launch(game)
                 }
-                GameMenuAction("▤", str("collections.title")) {
+                GameMenuAction(1, "▤", str("collections.title")) {
                     menuGame = null
                     openCollections(game = game)
                 }
-                GameMenuAction("⚙", str("action.settings")) {
+                GameMenuAction(2, "⚙", str("action.settings")) {
                     menuGame = null
                     onOpenGameSettings(game)
                 }
                 // Per-game BIOS: open the BIOS manager scoped to THIS game (no need to load it),
                 // since the BIOS manager isn't reachable from the in-game menu.
-                GameMenuAction("📀", str("bios.perGame.menu")) {
+                GameMenuAction(3, "📀", str("bios.perGame.menu")) {
                     menuGame = null
                     com.armsx2.navigation.UiNavigator.navigate(com.armsx2.navigation.AppRoute.BiosManager(game))
                 }
@@ -1059,7 +1084,7 @@ fun HomeScreen(
                 // disc, so the game's own menu is where people look for it — and it is the
                 // reason this is here as well as on the settings hub's Cheats tab: a feature
                 // reachable only from an in-game menu is a feature users report as missing.
-                GameMenuAction("🪄", str("cheats.title")) {
+                GameMenuAction(4, "🪄", str("cheats.title")) {
                     menuGame = null
                     com.armsx2.navigation.UiNavigator.navigate(
                         com.armsx2.navigation.AppRoute.Settings(
@@ -1072,7 +1097,7 @@ fun HomeScreen(
                 // rebuilt, leaving HomeShortcuts with no call site at all (issue #335).
                 // pin() returns false only when the launcher can't pin — surface that.
                 val addToHomeFailed = str("games.addToHome.unsupported")
-                GameMenuAction("📌", str("games.addToHome")) {
+                GameMenuAction(5, "📌", str("games.addToHome")) {
                     menuGame = null
                     shortcutScope.launch {
                         if (!com.armsx2.HomeShortcuts.pin(context, game))
@@ -1082,37 +1107,17 @@ fun HomeScreen(
                 // Only offered when the game is actually in Recently Played — this drops
                 // just this one entry, unlike the library-wide "Show Recently Played" toggle.
                 if (state.recentGames.any { it.uri == game.uri }) {
-                    GameMenuAction("🕐", str("games.removeRecent")) {
+                    GameMenuAction(6, "🕐", str("games.removeRecent")) {
                         viewModel.removeFromRecent(game)
                         menuGame = null
                     }
                 }
                 val hidden = com.armsx2.HiddenGames.isHidden(game)
-                GameMenuAction(if (hidden) "◍" else "🚫", str(if (hidden) "games.unhide" else "games.hide")) {
+                GameMenuAction(7, if (hidden) "◍" else "🚫", str(if (hidden) "games.unhide" else "games.hide")) {
                     viewModel.setHidden(game, !hidden)
                     menuGame = null
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun GameMenuAction(glyph: String, label: String, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth().padFocusRing(RoundedCornerShape(18.dp)),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text(glyph, color = MaterialTheme.colorScheme.primary, fontSize = 20.sp)
-            Text(label, style = MaterialTheme.typography.titleMedium)
         }
     }
 }
@@ -1607,6 +1612,9 @@ private fun GameCover(
     contentScale: ContentScale = ContentScale.Fit,
     placeholderText: Boolean = true,
     achievementBadge: Boolean = false,
+    size: Int = 256,
+    // False for the copy the game menu carries, which is not in a library slot.
+    inLibrary: Boolean = true,
 ) {
     val context = LocalContext.current
     // Read the 3D-cover flag explicitly (not just via game.coverUrl, which is
@@ -1619,13 +1627,15 @@ private fun GameCover(
     val models = remember(custom, game, use3d, CustomCovers.version.value, catalogueVersion) {
         listOfNotNull(custom) + game.coverUrls
     }
-    Box(modifier.clip(RoundedCornerShape(cornerRadius))) {
+    // The mirror image on a shelf hides with its cover, but is not where the cover is.
+    val place = if (inLibrary) Modifier.coverSpot(game.uri.toString(), record = placeholderText) else Modifier
+    Box(place.then(modifier).clip(RoundedCornerShape(cornerRadius))) {
         FallbackCoverImage(
             models = models,
             contentDescription = game.displayTitle(EnglishTitles.enabled.value),
             modifier = Modifier.fillMaxSize(),
             contentScale = contentScale,
-            size = 256,
+            size = size,
         ) {
             CoverPlaceholder(game.displayTitle(EnglishTitles.enabled.value), game.serial, showText = placeholderText)
         }
@@ -1711,6 +1721,7 @@ object HomeInputController {
     // Triangle's targets: the long-press menu, and the game behind a Recently Played slot.
     private var gameMenu: ((GameInfo) -> Unit)? = null
     private var recentGame: ((Int) -> GameInfo?)? = null
+    private var letterScroll: ((Int) -> Unit)? = null
     private var searchAvailable = false
     private var searchConfirm: (() -> Unit)? = null
     private var toolbarAtBottom = false
@@ -2012,6 +2023,7 @@ object HomeInputController {
      */
     fun openSelectedMenu(): Boolean {
         finishTileMove()
+        if (editSelectedTile()) return true
         val viewModel = owner ?: return false
         val game = when (zone.value) {
             HomeZone.Grid -> viewModel.selectedGame()
@@ -2022,13 +2034,18 @@ object HomeInputController {
         return true
     }
 
+    /** In the folder row: edit the highlighted folder, or open the menu of a game shown in it. */
+    fun editSelectedTile(): Boolean {
+        if (zone.value != HomeZone.Collections) return false
+        val edit = collectionEditActions.getOrNull(collectionIndex.intValue) ?: return false
+        finishTileMove()
+        edit()
+        return true
+    }
+
     fun openSelectedSettings(): Boolean {
         finishTileMove()
-        if (zone.value == HomeZone.Collections) {
-            val edit = collectionEditActions.getOrNull(collectionIndex.intValue) ?: return false
-            edit()
-            return true
-        }
+        if (zone.value == HomeZone.Collections) return editSelectedTile()
         val game = owner?.selectedGame() ?: return false
         com.armsx2.navigation.UiNavigator.navigate(com.armsx2.navigation.AppRoute.Settings(game = game))
         return true
@@ -2045,7 +2062,7 @@ object HomeInputController {
         val viewModel = owner ?: return false
         if (com.armsx2.data.library.GameCollections.selectedId.value == null) return false
         com.armsx2.data.library.GameCollections.select(null)
-        viewModel.collectionsChanged()
+        viewModel.collectionsChanged(null)
         zone.value = HomeZone.Grid
         userNavigated = false
         return true
@@ -2070,7 +2087,7 @@ object HomeInputController {
         return true
     }
 
-    /** Cycle the library layout Grid → List → Shelf (bound to R1). Gives the
+    /** Cycle the library layout Grid → List → Shelf (bound to X). Gives the
      *  controller direct access to all three view modes without needing to reach
      *  the touch-only toolbar toggle. */
     fun cycleLayout(): Boolean {
@@ -2079,12 +2096,25 @@ object HomeInputController {
         return true
     }
 
-    /** Cycle the library sort order (bound to L1). */
-    fun cycleSort(): Boolean {
+    /** The A-Z bar registers how to bring a letter's first game to the top while it is shown. */
+    fun setLetterScroll(scroll: ((Int) -> Unit)?) { letterScroll = scroll }
+
+    /** Move the selector to the first game of the next letter, or back (bound to L1 and R1). */
+    fun jumpLetter(forward: Boolean): Boolean {
         val viewModel = owner ?: return false
-        val entries = HomeSort.entries
-        val next = entries[(viewModel.state.value.sort.ordinal + 1) % entries.size]
-        viewModel.setSort(next)
+        if (viewModel.state.value.query.isNotBlank()) return false
+        finishTileMove()
+        val from = viewModel.selectedGame() ?: return false
+        if (viewModel.state.value.sort != HomeSort.Title) viewModel.setSort(HomeSort.Title)
+        val games = viewModel.state.value.visibleGames
+        val index = games.indexOfFirst { it.uri == from.uri }.coerceAtLeast(0)
+        val starts = LetterIndex.build(games.map { it.sortKey(EnglishTitles.enabled.value) })
+        val target = LetterIndex.step(starts, index, forward) ?: index
+        zone.value = HomeZone.Grid
+        userNavigated = true
+        viewModel.setSelection(target)
+        letterScroll?.invoke(target)
+        if (target != index) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.NAV)
         return true
     }
 }
