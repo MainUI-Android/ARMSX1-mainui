@@ -151,6 +151,7 @@ public class NativeApp {
 			@Override public int optionValue(String key, int fallback) { return SwanAchievementsTransport.optionValue(key, fallback); }
 			@Override public void option(String key, int value) { SwanAchievementsTransport.option(key, value); }
 			@Override public void unlocked(String title, int points, int seconds) { SwanAchievementsTransport.notifyUnlock(title, points, seconds); }
+			@Override public void notice(int kind, String key, String title, String detail, String image, int seconds) { SwanAchievementsTransport.notice(kind, key, title, detail, image, seconds); }
 			@Override public void event(int kind, int id, String text, boolean visible) { SwanAchievementsTransport.event(kind, id, text, visible); }
 			@Override public void unlockSound(String path) { SwanAchievementsTransport.unlockSound(path); }
 		});
@@ -160,7 +161,7 @@ public class NativeApp {
         Context context = getContext();
         if (context == null) throw new IllegalStateException("Backend context is unavailable");
         String config = new File(context.getFilesDir(), "settings.toml").getAbsolutePath();
-        if (lab == null) { lab = new dev.psxlab.ArmSxBackend(context, NativeApp::vmSetPaused, NativeApp::backendNotice); lab.setAdpf(adpf); lab.osdListener(com.armsx2.ui.OsdNotices.INSTANCE::post); }
+        if (lab == null) { lab = new dev.psxlab.ArmSxBackend(context, NativeApp::vmSetPaused, NativeApp::backendNotice); lab.setAdpf(adpf); lab.osdListener(com.armsx2.ui.OsdNotices.INSTANCE::post); lab.rumbleListener(NativeApp::onPadRumble); }
         initializeAchievements();
         lab.mediaResolver(source -> {
             com.armsx2.core.Ps1SafAccess.Session prepared = com.armsx2.core.Ps1SafAccess.INSTANCE.prepare(context, source, () -> !hasActiveVM());
@@ -446,11 +447,11 @@ public class NativeApp {
 
 	/** Repoint the RetroAchievements client at a loopback proxy. Persisted and applied live, so
 	 *  a running session picks up the new host. */
-	public static void setAchievementsHostOverride(String host) { unsupported("setAchievementsHostOverride"); }
+	public static void setAchievementsHostOverride(String host) { com.armsx2.achievements.RaHostOverride.set(getContext(), host); }
 
 	/** Drop the host override set by {@link #setAchievementsHostOverride}, restoring
 	 *  retroachievements.org. */
-	public static void clearAchievementsHostOverride() { unsupported("clearAchievementsHostOverride"); }
+	public static void clearAchievementsHostOverride() { com.armsx2.achievements.RaHostOverride.clear(getContext()); }
 
 	/** True iff the GS is currently in a HW renderer (OGL/VK), false for
 	 *  SW. Mirrors GSIsHardwareRenderer() from the GS thread. Polled by
@@ -525,21 +526,6 @@ public class NativeApp {
 	/** Validated literal Mesa variables, queued before opening a custom ICD. */
 	public static boolean setDriverDebugVariables(String variables) { unsupported("setDriverDebugVariables"); return false; }
 
-	/** Which GLES implementation the OpenGL presentation backend binds to:
-	 *  {@code "system"} or {@code "angle"} (ANGLE = Google's GLES-on-Vulkan
-	 *  translator, bundled as libEGL_angle.so + libGLESv2_angle.so).
-	 *
-	 *  Wins over settings.toml's {@code [video] gl_driver}, which is only the
-	 *  persisted default — call this before starting the VM. Takes effect on
-	 *  the next renderer init.
-	 *
-	 *  ANGLE is an implementation of the OpenGL backend, NOT a peer of Vulkan;
-	 *  selecting it does not change {@code gpu_backend}. */
-	public static void setGlDriver(String driver) { unsupported("setGlDriver"); }
-
-	/** The GLES implementation currently selected ("system" / "angle"). This is
-	 *  the REQUEST; use {@link #getActiveRenderer()} to see what actually loaded. */
-	public static String getGlDriver() { unsupported("getGlDriver"); return "system"; }
 	public static void setGpuHostHint(String hint) { unsupported("setGpuHostHint"); }
 
 	/** Active display API only; the full drawing/presentation path remains in engine diagnostics. */
@@ -576,30 +562,31 @@ public class NativeApp {
 	 *  ({@code [video] widescreen_hack}); persist UI changes there too. */
 	public static void setWidescreenHack(boolean enabled) { if(lab!=null)lab.widescreenHack(enabled); }
 
-	/** Deinterlacing for 480-line modes: 0 = weave (default, what always shipped),
-	 *  1 = bob, 2 = adaptive. Negative clears the override back to settings.toml
-	 *  ({@code [video] deinterlace}). Presentation only — next presented frame. */
-	public static void setDeinterlaceMode(int mode) { unsupported("setDeinterlaceMode"); }
-
 	/** Overscan crop: 0 = none (default), 1 = small, 2 = full. Trims the blanking
 	 *  border and zooms the kept region to the same rect. Negative clears back to
 	 *  settings.toml ({@code [video] overscan_crop}). Next presented frame. */
 	public static void setOverscanCrop(int mode) { if(lab!=null)lab.overscanCrop(mode); }
 
-	/** Display rotation in DEGREES clockwise: 0 / 90 / 180 / 270. Anything else clears
-	 *  the override back to settings.toml ({@code [video] display_rotation}). Applied by
-	 *  the present backend; the Vulkan backend cannot rotate and stays upright. */
-	public static void setDisplayRotation(int degrees) { unsupported("setDisplayRotation"); }
+	/** How the finished picture reaches the screen, applied to the running game: wait for the screen's refresh,
+	 *  smooth or sharp scaling, and clockwise rotation in degrees (0 / 90 / 180 / 270). Boot-time values come
+	 *  from settings.toml ({@code [video] vsync}, {@code smooth_scaling}, {@code display_rotation}). */
+	public static void setOutputOptions(boolean vsync, boolean smooth, int degrees) {
+		if (lab != null) lab.outputOptions(new dev.psxlab.ArmSxBackend.OutputOptions(vsync, smooth, degrees));
+	}
 
-	/** The three GLES-rasterizer video options, pushed together because the backend
-	 *  stores them together (frontend/gpu_hw_gl.c).
-	 *  textureFilter 0 = nearest (default), 1 = bilinear, 2 = xBR-style — textured
-	 *  polygons only. downsample 0 = off, -1 = Adaptive, positive = Box (including old
-	 *  factor values). Adaptive falls back to Box on GLES; both are inactive at 1x.
-	 *  lineDetect is retained for ABI compatibility and is not implemented by this core.
-	 *  Boot-time values come from settings.toml ({@code [video] texture_filter},
-	 *  {@code downsample}, {@code line_detect}). */
-	public static void setGlVideoOptions(int textureFilter, int downsample, int lineDetect) { unsupported("setGlVideoOptions"); }
+	/** PGXP geometry precision for the running game. Pictures drawn at 1x are not changed by it.
+	 *  Boot-time value comes from settings.toml ({@code [video] pgxp}). */
+	public static void setPgxp(boolean enabled) { if(lab!=null)lab.geometryPrecision(enabled); }
+
+	/** Texture filtering for the running game: 0 nearest, 1 bilinear, 2 xBR-style. Pictures drawn at 1x
+	 *  are not changed by it. Boot-time value comes from settings.toml ({@code [video] texture_filter}). */
+	public static void setTextureFilter(int mode) { if(lab!=null)lab.textureFilter(mode); }
+
+	/** Downsampling, applied to the running game: 0 = off, -1 = Adaptive, positive = Box.
+	 *  scale is the resolution to average down to, in multiples of the console's own; it does
+	 *  nothing unless the game is drawn above that. Boot-time values come from settings.toml
+	 *  ({@code [video] downsample}, {@code downsample_scale}). */
+	public static void setDownsample(int mode, int scale) { if(lab!=null)lab.downsample(mode,scale); }
 	/** PS1 texture dumping and replacement (psx/texrep.h). REAL native
 	 *  (Java_kr_co_iefriends_pcsx2_NativeApp_setPs1TextureOptions ->
 	 *  psxe_host_set_texture_options), parked and applied on the emulation thread.
@@ -640,40 +627,55 @@ public class NativeApp {
 	 *  (80h), so a game that does not understand multitaps reports NO controller at all.
 	 *  Real hardware behaves identically — that is why an SCPH-1070 has a physical
 	 *  1-player/multitap switch. */
-	public static void setMultitapEnabled(boolean enabled) { unsupported("setMultitapEnabled"); }
+	public static void setMultitapEnabled(boolean enabled) { setMultiplayerMode(enabled ? 1 : 0); }
 	/** Port bits: 0 = standard, 1 = port 1, 2 = port 2, 3 = both. */
-	public static void setMultiplayerMode(int mode) { unsupported("setMultiplayerMode"); }
-	public static void setControllerTypes(int controller1, int controller2) { unsupported("setControllerTypes"); }
+	public static void setMultiplayerMode(int mode) { if (lab != null) lab.multitaps(mode & 3); }
+	/** Libretro device ids, see Ps1ControllerType. */
+	public static void setControllerTypes(int controller1, int controller2) { if (lab != null) lab.controllerTypes(padType(controller1), padType(controller2)); }
+	private static int padType(int deviceId) {
+		return switch (deviceId) {
+			case 0 -> dev.psxlab.core.PadState.ABSENT;
+			case 1 -> dev.psxlab.core.PadState.DIGITAL;
+			case 517 -> dev.psxlab.core.PadState.JOYSTICK;
+			case 773 -> dev.psxlab.core.PadState.NEGCON;
+			case 1029 -> dev.psxlab.core.PadState.NEGCON_RUMBLE;
+			case 260 -> dev.psxlab.core.PadState.GUNCON;
+			case 258 -> dev.psxlab.core.PadState.MOUSE;
+			default -> dev.psxlab.core.PadState.DUALSHOCK;
+		};
+	}
+	/** {player, x, y, ...} as fractions of the game window for each light gun plugged in. */
+	public static float[] gunPoints() { return lab == null ? new float[0] : lab.gunPoints(); }
 
-	/** Rewind: keep a ring of save states and step backwards through it
-	 *  (psx/rewind.h). [seconds] 1..60, [frequency] 1..8 snapshots per second.
+	/** Rewind: keep recent moments of the game and step backwards through them
+	 *  (dev.psxlab.core.RewindBuffer). [seconds] 1..60, [frequency] 1..8 moments per second.
 	 *
-	 *  seconds x frequency is a MEMORY figure, not just a duration — one snapshot is
-	 *  ~3.5 MB, so 10 s at 2/s is ~70 MB. Nothing is allocated while it is off. Use
+	 *  seconds x frequency is a MEMORY figure, not just a duration — each moment costs the
+	 *  memory that changed since the one before. Nothing is allocated while it is off. Use
 	 *  {@link #rewindSnapshotBytes()} to show the real cost next to the control. */
-	public static void setRewind(boolean enabled, int seconds, int frequency) { unsupported("setRewind"); }
+	public static void setRewind(boolean enabled, int seconds, int frequency) { if (lab != null) lab.rewind(enabled, seconds, frequency); }
 
 	/** Runahead: re-simulate [frames] frames every frame so the picture reacts sooner,
 	 *  0..5, 0 = off (the default). Costs a state save + a state load + [frames] extra
 	 *  emulated frames EVERY frame — on a device already at 100% speed this does not hide
 	 *  latency, it cuts the frame rate. */
-	public static void setRunahead(int frames) { unsupported("setRunahead"); }
+	public static void setRunahead(int frames) { if (lab != null) lab.runahead(frames); }
 
 	/** Hold-to-rewind: true while the bound button is down. Each frame the emulator then
 	 *  steps one snapshot BACK instead of advancing; at the end of the buffer it holds
 	 *  still rather than resuming forward play. Needs {@link #setRewind} on first. */
-	public static void setRewindActive(boolean active) { unsupported("setRewindActive"); }
+	public static void setRewindActive(boolean active) { if (lab != null) lab.rewindHeld(active); }
 
 	/** One-shot step back, for a menu row or a tap. Additive with the hold above. */
-	public static void rewindStepBack() { unsupported("rewindStepBack"); }
+	public static void rewindStepBack() { if (lab != null) lab.rewindStep(); }
 
 	/** Bytes ONE rewind snapshot costs. Measured from the running machine once a state has
 	 *  been captured, an estimate before that — so a settings row can show a real figure
 	 *  with no game loaded. Multiply by seconds x frequency for the buffer's size. */
-	public static long rewindSnapshotBytes() { unsupported("rewindSnapshotBytes"); return 0L; }
+	public static long rewindSnapshotBytes() { return lab == null ? 0L : lab.rewindMomentBytes(); }
 
 	/** Bytes the rewind ring is holding right now. 0 while rewind is off. */
-	public static long rewindBytesHeld() { unsupported("rewindBytesHeld"); return 0L; }
+	public static long rewindBytesHeld() { return lab == null ? 0L : lab.rewindBytesHeld(); }
 	/**
 	 * Physical-controller entry point (every KeyEvent / MotionEvent write in
 	 * MainActivityRuntime funnels here). Was a no-op stub, which is exactly why
@@ -873,9 +875,8 @@ public class NativeApp {
 	 *  when a disc is identified at boot (with its box art), an achievement unlock (with its
 	 *  badge), a leaderboard attempt, a completed set, a saved sign-in that expired.
 	 *
-	 *  Called from native (frontend/android_jni.cpp AchievementsNotify) on the emulation thread,
-	 *  by the notice pump in frontend/achievements.cpp — never straight out of an rc_client
-	 *  callback, which can land on any thread. Hops to the main looper here because
+	 *  Called through SwanAchievementsTransport.notice, from the emulation thread or the
+	 *  achievements worker (psxlab achievements_jni.cpp). Hops to the main looper here because
 	 *  {@link com.armsx2.ui.RaToasts} is Compose state, and the overlay that renders it is hosted
 	 *  once in WindowImpl so it shows over the game and over the library alike.
 	 *
@@ -1132,12 +1133,13 @@ public class NativeApp {
 	 *  from the window's display cutout; 0 on devices without one. Only affects portrait
 	 *  top-aligned output. */
 	public static void setPortraitRenderTopInset(int pixels) { unsupported("setPortraitRenderTopInset"); }
-	/** SPU2 output volume, percent (0..200). Applies live + persists. */
-	public static void setAudioVolume(int volume) { if(lab!=null)lab.audioVolume(volume); }
-	/** Mute/unmute SPU2 output. Applies live + persists. */
-	public static void setAudioMuted(boolean muted) { if(lab!=null)lab.audioMuted(muted); }
-	/** Swap final stereo output channels L&lt;-&gt;R (flipped-speaker devices). Applies live + persists. */
-	public static void setAudioSwapChannels(boolean swap) {  }
+	/** The [audio] settings, applied to the running game. Volumes are percent (0..200); bufferMs is how
+	 *  much audio is kept queued. Boot-time values come from settings.toml. */
+	public static void setAudioOptions(int volume, boolean muted, int fastForwardVolume, boolean muteFastForward,
+	                                   boolean swapChannels, boolean skipReverb, int bufferMs) {
+		if (lab != null) lab.audioOptions(new dev.psxlab.ArmSxBackend.AudioOptions(volume, muted, fastForwardVolume,
+				muteFastForward, swapChannels, skipReverb, bufferMs));
+	}
 	public static void speedhackEecyclerate(int value) {  }
 	public static void speedhackEecycleskip(int value) {  }
 	public static void setInstantVU1(boolean enabled) {  }
@@ -1166,7 +1168,6 @@ public class NativeApp {
 	 *  EXPERIMENTAL. Android's EAS scheduler usually beats hand-pinning, so off stays the
 	 *  recommendation. Applies live and also honoured at boot — safe to set before
 	 *  runVMThread. Implemented natively in frontend/perf_hint.c. */
-	public static void setAffinityMode(int mode) { unsupported("setAffinityMode"); }
 	public static void renderPreloading(int value) {  }
 
 	// toggleTextureDumping() lived here and was an empty stub returning false, wired to a
@@ -1229,14 +1230,13 @@ public class NativeApp {
     public static void setFrameGeneration(boolean enabled,int multiplier){if(lab!=null)lab.frameGeneration(enabled,multiplier);}
     public static String frameGenerationStatus(){return lab==null?"Start a game to see frame generation status":lab.frameGenerationStatus();}
 	/** Diagnostic APK only; normal builds ignore the request. */
-	public static void setPacingDiagnosticMode(int mode) { unsupported("setPacingDiagnosticMode"); }
 	public static void configureSwanCardPaths(String first, String second) { if (lab == null) return; String[] paths = {first, second}; for (int i = 0; i < paths.length; i++) if (paths[i] != null && !paths[i].isBlank() && !paths[i].equals(lab.cardPath(i))) { if (!lab.importCard(i, new File(paths[i]))) throw new IllegalStateException(lab.lastError()); } }
 	/** Eight ports, each with 16 libretro joypad bits followed by four signed stick axes. */
 	public static int[] getControlInputSnapshot() {
         int[] result = new int[8 * 20];
         if (lab == null) return result;
         int[] psxBits = {14, 15, 0, 3, 4, 6, 7, 5, 13, 12, 10, 11, 8, 9, 1, 2};
-        for (int port = 0; port < 2; port++) {
+        for (int port = 0; port < 8; port++) {
             dev.psxlab.core.PadState.State pad = lab.pad(port);
             for (int key = 0; key < psxBits.length; key++) result[port * 20 + key] = (pad.pressed() >>> psxBits[key]) & 1;
             int[] axes = {pad.leftX(), pad.leftY(), pad.rightX(), pad.rightY()};
@@ -1289,13 +1289,12 @@ public class NativeApp {
 	 *  the machine keeps running at full speed: 0 off, 1..5 fixed (present 1 of every N+1),
 	 *  -1 adaptive (drop one only when the frame pacer reports the device fell behind). It rides
 	 *  this call because the same panel edits it and the whole policy is pushed at once.
-	 *  Persisted in settings.toml's [runtime] table, which the core reads at boot.
-	 *  <p>PSX Lab applies all but frameSkip (see ArmSxBackend.speedLimits); it presents what the
-	 *  display can take on its own. */
+	 *  Persisted in settings.toml's [runtime] table, which the core reads at boot. */
 	public static void setSpeedLimits(boolean frameLimit, int speedPercent, int fpsLimit, float fastForwardSpeed, int frameSkip) {
 		if (lab == null) { return; }
 		lab.fastForwardSpeed(fastForwardSpeed);
 		lab.speedLimits(frameLimit, speedPercent, fpsLimit);
+		lab.frameSkip(frameSkip);
 	}
 	/** Implemented natively: queue a game path/URI for the running loop to boot, so a disc
 	 *  swap does not need the process torn down. */

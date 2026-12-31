@@ -73,7 +73,7 @@ data class Ps1Settings(
     val audioMuteFastForward: Boolean = false,
     val audioSwapChannels: Boolean = false,
     val audioSkipReverb: Boolean = false,
-    val audioBufferMs: Int = 20,                 // 20..100; cadence-safe floor on Android
+    val audioBufferMs: Int = 90,                 // audio kept queued; see AUDIO_BUFFER_MS
     val audioDriver: String = AUDIO_OPENSLES,    // opensles | aaudio | default
     // Keep emulating and playing with the app off-screen / the screen off. Default OFF, and the
     // native default in frontend/config.c matches — a mismatch here is how a native gate turns
@@ -96,7 +96,7 @@ data class Ps1Settings(
     // MUST match config.c's cfg->gpu_backend default (3 = vulkan). A Kotlin default that
     // disagrees with the core's is how a renderer ends up showing one thing and running another.
     val gpuBackend: String = GPU_VULKAN,         // software | sdl-accelerated | opengl | angle | vulkan
-    val textureScaleMode: Boolean = false,       // bilinear filtering
+    val textureScaleMode: Boolean = true,        // smooth scaling of the finished picture
     val debugPanel: Boolean = false,
     val stretchMode: Boolean = false,
     val displayAspect: String = ASPECT_CLASSIC,  // classic | square | wide16x9 | custom
@@ -154,6 +154,8 @@ data class Ps1Settings(
     val textureFilter: String = FILTER_NEAREST,   // nearest | bilinear | xbr
     // 0 = disabled, -1 = adaptive, positive = box. Old factor values remain Box.
     val downsample: Int = 0,
+    // The resolution downsampling averages to, in multiples of the console's own.
+    val downsampleScale: Int = 1,
     // Presentation only: never run emulation/audio again for an inserted frame.
     val framePresentation: String = "off", // off | bfi | shader_subframes
     val presentationMultiplier: Int = 2,
@@ -260,12 +262,7 @@ data class Ps1Settings(
         // binds EGL directly to the Compose Surface's ANativeWindow, which removes the
         // full-resolution CPU blit the software path does. Vulkan is EXPERIMENTAL.
         const val GPU_OPENGL = "opengl"
-        /** ANGLE is Google's GLES-on-Vulkan translator, bundled as libEGL_angle.so +
-         *  libGLESv2_angle.so. It is an IMPLEMENTATION of the OpenGL backend, not a peer of
-         *  Vulkan — selecting it runs the same GLES 3.0 present path against ANGLE's EGL
-         *  instead of the system driver. It is a top-level token here purely so the renderer
-         *  list stays one flat choice; frontend/config.c maps it to gpu_backend=opengl plus
-         *  gl_driver=angle. */
+        /** Old engine only (Google's GLES-on-Vulkan translator); read as OpenGL now. */
         const val GPU_ANGLE = "angle"
         const val GPU_VULKAN = "vulkan"
         /** Single source of truth for BOTH renderer pickers (full Settings → Video, and the
@@ -280,15 +277,24 @@ data class Ps1Settings(
         //
         // ★ GPU_BACKENDS and GPU_BACKEND_LABELS are matched BY POSITION (the quick menu zips them,
         // the settings tab indexes both). Reorder them together or a chip selects the wrong backend.
-        val GPU_BACKENDS = listOf(GPU_VULKAN, GPU_OPENGL, GPU_ANGLE, GPU_ACCELERATED, GPU_SOFTWARE)
+        val GPU_BACKENDS = listOf(GPU_VULKAN, GPU_OPENGL, GPU_SOFTWARE)
+
+        /**
+         * Where a stored backend sits in [GPU_BACKENDS]. Files from the old engine can still say
+         * "angle" or "sdl-accelerated"; this engine draws both with the phone's own OpenGL ES
+         * (RendererSelection), so that is the one they show as.
+         */
+        fun gpuBackendIndex(stored: String): Int = when (stored) {
+            GPU_ANGLE, GPU_ACCELERATED -> GPU_BACKENDS.indexOf(GPU_OPENGL)
+            else -> GPU_BACKENDS.indexOf(stored).coerceAtLeast(0)
+        }
+
         /** Localized. A `get()` rather than a stored list so a live language switch re-reads it —
          *  a `val` would freeze whatever language was current when this class first loaded. */
         val GPU_BACKEND_LABELS: List<String>
             get() = listOf(
                 I18n.get("renderer.gpuBackend.vulkan"),
                 I18n.get("renderer.gpuBackend.systemGl"),
-                I18n.get("renderer.gpuBackend.angle"),
-                I18n.get("renderer.gpuBackend.sdlAccel"),
                 I18n.get("renderer.gpuBackend.software"),
             )
 
@@ -363,6 +369,9 @@ data class Ps1Settings(
         /** Stable mode values; historical positive factors are read as Box. */
         val DOWNSAMPLE_FACTORS = listOf(0, 1, -1)
 
+        /** What downsampling can average to. Only those below the internal resolution do anything. */
+        val DOWNSAMPLE_SCALES = listOf(1, 2, 3, 4)
+
         fun downsampleLabel(factor: Int): String =
             when { factor == -1 -> "Adaptive"; factor > 0 -> "Box"; else -> I18n.get("common.off") }
 
@@ -386,11 +395,11 @@ data class Ps1Settings(
          *  NativeApp.rewindSnapshotBytes() as soon as a game has run. */
         const val REWIND_ESTIMATED_SNAPSHOT_BYTES = 3_670_016L
 
-        /** Hard ceiling the core puts on the whole ring, whatever the settings ask for; past
-         *  it the DEPTH shrinks rather than the allocation failing. MUST match
-         *  PSX_REWIND_MAX_BYTES in psx/rewind.h — a label that promises more history than the
-         *  core will keep is worse than no label. */
-        const val REWIND_MAX_BUFFER_BYTES = 384L * 1024L * 1024L
+        /** Hard ceiling the engine puts on the whole history, whatever the settings ask for;
+         *  past it the DEPTH shrinks rather than the allocation failing. MUST match
+         *  ArmSxBackend.REWIND_BUDGET — a label that promises more history than the engine
+         *  will keep is worse than no label. */
+        val REWIND_MAX_BUFFER_BYTES: Long = minOf(384L * 1024L * 1024L, Runtime.getRuntime().maxMemory() / 3)
 
         /** "~70 MB" for a seconds/frequency pair, using the core's own snapshot size when it
          *  has one. This is the number the rewind rows put in front of the user — a buffer
@@ -427,9 +436,8 @@ data class Ps1Settings(
         const val AUDIO_AAUDIO = "aaudio"
         val AUDIO_DRIVERS = listOf(AUDIO_OPENSLES, AUDIO_AAUDIO)
 
-        /** Device buffer sizes offered by the Audio tab, in ms. One PAL frame is the safe floor
-         *  for Android callback cadence; smaller periods can drain between emulated frames. */
-        val AUDIO_BUFFER_MS = listOf(20, 30, 50, 80)
+        /** How much audio the engine keeps queued, in ms. Below about 50 a single late frame is heard. */
+        val AUDIO_BUFFER_MS = listOf(50, 70, 90, 120, 150)
 
         /** Fast-forward multipliers, in the order the UI shows them. 0 = uncapped. */
         val FAST_FORWARD_SPEEDS = listOf(1.5f, 2f, 3f, 4f, 0f)

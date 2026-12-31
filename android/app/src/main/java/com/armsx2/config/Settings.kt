@@ -388,10 +388,8 @@ data class Settings(
      *  "performance cores". Implemented in frontend/perf_hint.c, which detects the performance
      *  cluster from each core's cpuinfo_max_freq rather than assuming core indices.
      *
-     *  Pushed to native via NativeApp.setAffinityMode before runVMThread, and again live from
-     *  the Graphics tab / pause menu rows. Per-game because a heavier title can want the pin
-     *  while a light one does better left alone. Off is still the recommended default —
-     *  Android's EAS scheduler usually beats hand-pinning. */
+     *
+     *  Not read by the current engine and no longer in the menus; kept so saved files still load. */
     val affinityMode: Int = 0,
     /** EmuCore/GS FramerateNTSC — the emulated PS2 vsync rate for NTSC games
      *  (PCSX2 default 59.94). Lowering it slows the game's target rate; raising it
@@ -737,11 +735,8 @@ data class Settings(
         // GS-thread global, applied live; no persisted EmuCore key needed.
         if (emitSink == null) NativeApp.setFrameSkip(frameSkip.coerceIn(0, 5))
         if (emitSink == null) NativeApp.setPortraitRenderTop(portraitRenderTop)
-        // Audio (SPU2). Volume/mute are live native setters; the rest are written
-        // to the base layer and applied on commit (SPU2 stream reconfigure).
-        if (emitSink == null) NativeApp.setAudioVolume(audioVolume.coerceIn(0, 200))
-        if (emitSink == null) NativeApp.setAudioMuted(audioMuted)
-        if (emitSink == null) NativeApp.setAudioSwapChannels(audioSwapChannels)
+        // Volume, mute and channel swap live in settings.toml [audio] and reach the engine through
+        // Ps1Audio. Pushing this file's own copies here used to undo what the Audio tab had set.
         put("SPU2/Output", "SyncMode", "string", if (audioTimeStretch) "TimeStretch" else "Disabled")
         put("SPU2/Output", "BufferMS", "int", audioBufferMs.coerceIn(10, 200).toString())
         put("SPU2/Output", "OutputLatencyMS", "int", audioOutputLatencyMs.coerceIn(5, 200).toString())

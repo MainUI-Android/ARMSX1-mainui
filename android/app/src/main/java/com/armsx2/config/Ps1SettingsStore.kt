@@ -455,7 +455,8 @@ object Ps1SettingsStore {
         appendLine("    mute_fast_forward = ${s.audioMuteFastForward}")
         appendLine("    swap_channels = ${s.audioSwapChannels}")
         appendLine("    skip_reverb = ${s.audioSkipReverb}")
-        appendLine("    buffer_ms = ${s.audioBufferMs}")
+        // Not the old "buffer_ms": every file holds its default of 20, which nothing ever applied.
+        appendLine("    latency_ms = ${s.audioBufferMs}")
         appendLine("    driver = ${str(s.audioDriver)}")
         appendLine("    background_playback = ${s.audioBackgroundPlayback}")
         appendLine()
@@ -471,7 +472,8 @@ object Ps1SettingsStore {
         appendLine("    frame_time_buffer_ms = ${s.frameTimeBufferMs.coerceIn(0, 10)}")
         appendLine("    max_queued_frames = ${s.maxQueuedFrames.coerceIn(1, 3)}")
         appendLine("    gpu_backend = ${str(s.gpuBackend)}")
-        appendLine("    texture_scale_mode = ${s.textureScaleMode}")
+        // Not the old "texture_scale_mode": every file holds its default of false, but the picture was always smooth.
+        appendLine("    smooth_scaling = ${s.textureScaleMode}")
         appendLine("    debug_panel = ${s.debugPanel}")
         appendLine("    stretch_mode = ${s.stretchMode}")
         appendLine("    display_aspect = ${str(s.displayAspect)}")
@@ -499,6 +501,7 @@ object Ps1SettingsStore {
         appendLine("    widescreen_hack = ${s.widescreenHack}")
         appendLine("    texture_filter = ${str(s.textureFilter)}")
         appendLine("    downsample = ${s.downsample}")
+        appendLine("    downsample_scale = ${s.downsampleScale.coerceIn(1, 4)}")
         appendLine("    frame_presentation = ${str(s.framePresentation)}")
         appendLine("    presentation_multiplier = ${s.presentationMultiplier.coerceIn(2, 4)}")
         appendLine("    frame_generation = ${s.frameGeneration}")
@@ -615,7 +618,7 @@ object Ps1SettingsStore {
             "mute_fast_forward" -> s.copy(audioMuteFastForward = value.toBoolean())
             "swap_channels" -> s.copy(audioSwapChannels = value.toBoolean())
             "skip_reverb" -> s.copy(audioSkipReverb = value.toBoolean())
-            "buffer_ms" -> s.copy(audioBufferMs = value.toIntOrNull() ?: s.audioBufferMs)
+            "latency_ms" -> s.copy(audioBufferMs = value.toIntOrNull() ?: s.audioBufferMs)
             "driver" -> s.copy(audioDriver = unquote(value))
             "background_playback" -> s.copy(audioBackgroundPlayback = value.toBoolean())
             else -> s
@@ -633,7 +636,7 @@ object Ps1SettingsStore {
             "frame_time_buffer_ms" -> s.copy(frameTimeBufferMs = (value.trim().toIntOrNull() ?: 2).coerceIn(0, 10))
             "max_queued_frames" -> s.copy(maxQueuedFrames = (value.trim().toIntOrNull() ?: 2).coerceIn(1, 3))
             "gpu_backend" -> s.copy(gpuBackend = unquote(value))
-            "texture_scale_mode" -> s.copy(textureScaleMode = value.toBoolean())
+            "smooth_scaling" -> s.copy(textureScaleMode = value.toBoolean())
             "debug_panel" -> s.copy(debugPanel = value.toBoolean())
             "stretch_mode" -> s.copy(stretchMode = value.toBoolean())
             "display_aspect" -> s.copy(displayAspect = unquote(value))
@@ -666,6 +669,7 @@ object Ps1SettingsStore {
                 "false" -> 0
                 else -> value.trim().toIntOrNull() ?: s.downsample
             })
+            "downsample_scale" -> s.copy(downsampleScale = (value.trim().toIntOrNull() ?: 1).coerceIn(1, 4))
             "frame_presentation" -> s.copy(framePresentation = unquote(value).takeIf {
                 it in listOf("off", "bfi", "shader_subframes")
             } ?: "off")

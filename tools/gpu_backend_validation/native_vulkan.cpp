@@ -125,4 +125,120 @@ void fastRaster(Device& device){
     gpu.wait();std::puts("3x fast native Vulkan: ordered masks/blending, feedback snapshots, untouched HD gaps, masked uploads, restore and visible-frame reuse passed.");
 }
 }
-int main(){std::setvbuf(stdout,nullptr,_IONBF,0);try{footprints();{Device device;raster(device,1);raster(device,2);raster(device,3);fastRaster(device);}if(validationErrors)throw std::runtime_error(std::to_string(validationErrors)+" Vulkan validation errors");return 0;}catch(const std::exception& error){std::fprintf(stderr,"FAIL: %s\n",error.what());return 1;}}
+// Downsampled pictures against the same averages taken here from the full-size capture.
+void downsampling(Device& device,int scale){
+    NativeVulkanGpu gpu(device.context,scale);int env[7]={0,0,0,0,1023|(511<<10),0,0};std::vector<int> words;std::mt19937 random(0x424f58);
+    auto add=[&](std::vector<int> packet){words.push_back(int(packet.size()));words.insert(words.end(),packet.begin(),packet.end());words.insert(words.end(),env,env+7);};
+    add({0x60305070,0,64|(48<<16)});for(int i=0;i<9;i++){auto at=[&]{return int(24+random()%40)|(int(random()%48)<<16);};add({int(0x20000000|(random()&0xffffff)),at(),at(),at()});}
+    gpu.batch(words.data(),words.size());
+    const int state[]={0,0,0,0,640,0,48,0},W=64*scale,H=48*scale;std::vector<uint32_t> full(W*H),out(W*H);gpu.capture(state,full.data());
+    auto channel=[](uint32_t pixel,int c){return int(pixel>>(c*8))&255;};auto near=[](int actual,double expected){return std::abs(actual-expected)<=1.01;};
+    assert(!Downsample::of(Downsample::BOX,scale,scale).mode&&!Downsample::of(Downsample::ADAPTIVE,scale+1,scale).mode);
+    unsigned smoothed=0,kept=0;
+    for(int target=1;target<scale;target++){
+        const int w=64*target,h=48*target;gpu.capture(state,out.data(),Downsample::of(Downsample::BOX,target,scale));
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++)for(int c=0;c<3;c++){double sum=0;
+            // One output pixel is scale by scale steps of a grid on which both pictures line up.
+            for(int j=0;j<scale;j++)for(int i=0;i<scale;i++)sum+=channel(full[(y*scale+j)/target*W+(x*scale+i)/target],c);
+            assert(near(channel(out[y*w+x],c),sum/(scale*scale)));}
+        gpu.capture(state,out.data(),Downsample::of(Downsample::ADAPTIVE,target,scale));
+        for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+            const int cx=x/scale*scale,cy=y/scale*scale;bool flat=true;for(int j=0;j<scale;j++)for(int i=0;i<scale;i++)flat&=full[(cy+j)*W+cx+i]==full[cy*W+cx];
+            if(flat){assert(out[y*W+x]==full[y*W+x]);kept++;continue;}
+            const int reach=(scale+target-1)/target,step=reach>3?2:1;double sums[3]{},total=0;
+            for(int j=1-reach;j<reach;j+=step)for(int i=1-reach;i<reach;i+=step){int weight=(reach-std::abs(i))*(reach-std::abs(j));uint32_t from=full[std::clamp(y+j,0,H-1)*W+std::clamp(x+i,0,W-1)];for(int c=0;c<3;c++)sums[c]+=channel(from,c)*weight;total+=weight;}
+            bool average=true;for(int c=0;c<3;c++)average&=near(channel(out[y*W+x],c),sums[c]/total);
+            assert(average||out[y*W+x]==full[y*W+x]);smoothed+=average&&out[y*W+x]!=full[y*W+x];
+        }
+    }
+    assert(kept&&smoothed);gpu.wait();std::printf("Downsampling from %dx: every lower resolution, box and adaptive, passed (%u smoothed, %u kept).\n",scale,smoothed,kept);
+}
+// A surface in perspective made of PGXP corners: no cracks or overlaps, textures bent as the surface is,
+// and the console's own picture untouched.
+void precision(Device& device,int scale){
+    auto context=device.context;context.orderedColor=false;NativeVulkanGpu gpu(context,scale);std::vector<int> vram(1024*512);Raster reference{vram.data(),nullptr};
+    // Texture page 8 (512,0): each texel says where it is, 32 by 32, in direct colour.
+    for(int v=0;v<32;v++)for(int u=0;u<32;u++)vram[v*1024+512+u]=0x8000|u|v<<5;gpu.set(vram.data());
+    constexpr int CELLS=3;
+    struct Point{double x,y,z;int xy,corner;};std::vector<Point> points;
+    for(int j=0;j<=CELLS;j++)for(int i=0;i<=CELLS;i++){double s=double(i)/CELLS,t=double(j)/CELLS,z=300+1500*t+200*s,x=128+(s*400-200)*300/z,y=8+150*(1-300/z)*1.2;Point p{x,y,z,0,0};int ix=int(std::floor(x)),iy=int(std::floor(y));
+        p.corner=int(std::lround((x-ix)*64))|int(std::lround((y-iy)*64))<<8|int(std::lround(z))<<16;p.xy=(ix&65535)|int(uint32_t(iy)<<16);p.x=ix+std::lround((x-ix)*64)/64.0;p.y=iy+std::lround((y-iy)*64)/64.0;p.z=std::lround(z);points.push_back(p);}
+    const int W=256*scale,H=140*scale,state[]={0,0,0,0,2560,0,140,0};std::vector<uint32_t> pictures[3];
+    for(int pass=0;pass<3;pass++){
+        // 0: opaque texture (graphics path). 1: the same through the ordered compute path. 2: additive flat colour.
+        int env[7]={0,(2<<7)|8|(pass==2?32:0),0,0,1023|(511<<10),0,pass==1?2:0};std::vector<int> words,corners;gpu.fill(0,0,512|(256<<16));for(int y=0;y<256;y++)std::fill_n(vram.begin()+y*1024,512,0);
+        for(int j=0;j<CELLS;j++)for(int i=0;i<CELLS;i++){const int at=j*(CELLS+1)+i,index[4]={at,at+1,at+CELLS+1,at+CELLS+2},u0=i*31/CELLS,u1=(i+1)*31/CELLS,v0=j*31/CELLS,v1=(j+1)*31/CELLS;std::vector<int> packet;
+            auto xy=[&](int k){return points[index[k]].xy;};
+            if(pass==2)packet={int(0x2a101010),xy(0),xy(1),xy(2),xy(3)};else packet={int(0x2d808080),xy(0),u0|v0<<8,xy(1),u1|v0<<8|(env[1]<<16),xy(2),u0|v1<<8,xy(3),u1|v1<<8};
+            words.push_back(int(packet.size()));words.insert(words.end(),packet.begin(),packet.end());words.insert(words.end(),env,env+7);for(int k:index)corners.push_back(points[k].corner);reference.e=env;reference.polygon(packet.data(),uint32_t(packet[0])>>24);}
+        gpu.batch(words.data(),int(words.size()),corners.data(),int(corners.size()));pictures[pass].resize(W*H);gpu.capture(state,pictures[pass].data());compare(gpu,vram,"native picture under PGXP");
+    }
+    unsigned inside=0,bent=0,wrong=0,differ=0;
+    for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+        const double px=double(x)/scale,py=double(y)/scale;bool covered=false,edge=false;double u=0,v=0,flatV=0;
+        for(int j=0;j<CELLS&&!covered;j++)for(int i=0;i<CELLS&&!covered;i++){const int at=j*(CELLS+1)+i,corner[4]={at,at+1,at+CELLS+1,at+CELLS+2},us[4]={i*31/CELLS,(i+1)*31/CELLS,i*31/CELLS,(i+1)*31/CELLS},vs[4]={j*31/CELLS,j*31/CELLS,(j+1)*31/CELLS,(j+1)*31/CELLS};
+            for(int half=0;half<2&&!covered;half++){const Point *a=&points[corner[half]],*b=&points[corner[half+1]],*c=&points[corner[half+2]];auto cross=[](double ax,double ay,double bx,double by){return ax*by-ay*bx;};
+                double area=cross(b->x-a->x,b->y-a->y,c->x-a->x,c->y-a->y),wb=cross(px-a->x,py-a->y,c->x-a->x,c->y-a->y)/area,wc=cross(b->x-a->x,b->y-a->y,px-a->x,py-a->y)/area,wa=1-wb-wc,least=std::min({wa,wb,wc});edge|=std::abs(least)<1e-3;
+                if(least>=1e-3){covered=true;double na=wa/a->z,nb=wb/b->z,nc=wc/c->z,n=na+nb+nc;u=(na*us[half]+nb*us[half+1]+nc*us[half+2])/n;v=(na*vs[half]+nb*vs[half+1]+nc*vs[half+2])/n;
+                    // Reads stay inside the triangle's own texels, whose far edge is exclusive.
+                    u=std::clamp(u+0.5,double(std::min({us[half],us[half+1],us[half+2]})),std::max({us[half],us[half+1],us[half+2]})-0.001);v=std::clamp(v+0.5,double(std::min({vs[half],vs[half+1],vs[half+2]})),std::max({vs[half],vs[half+1],vs[half+2]})-0.001);flatV=wa*vs[half]+wb*vs[half+1]+wc*vs[half+2];}}}
+        const uint32_t textured=pictures[0][y*W+x],ordered=pictures[1][y*W+x],flat=pictures[2][y*W+x]&0xffffff;differ+=textured!=ordered;
+        // Added exactly once everywhere on the surface: nothing missing between triangles, nothing doubled.
+        assert(flat==0||flat==0x101010);if(covered)assert(flat==0x101010);else if(!edge)assert(flat==0);
+        if(!covered||edge)continue;inside++;const int gotU=int(ordered>>19)&31,gotV=int(ordered>>11)&31;
+        assert(std::abs(gotU+0.5-u)<=0.55&&std::abs(gotV+0.5-v)<=0.55);wrong+=gotU!=int(u)||gotV!=int(v);bent+=std::abs(flatV+0.5-v)>1;
+    }
+    assert(inside>5000&&bent>inside/20&&wrong<inside/50&&differ<inside/500);
+    std::printf("PGXP %dx: %u pixels without cracks or overlaps, textures in perspective (%u would have bent by over a texel, %u edge texels differ from exact, %u between drawing paths), native picture unchanged.\n",scale,inside,bent,wrong,differ);
+}
+// Runahead: drawing between hold(false) and hold(true) must leave no trace, native or enhanced, field after field.
+void runahead(Device& device,int scale,bool ordered){
+    auto context=device.context;if(ordered&&!context.orderedColor)return;context.orderedColor=ordered;NativeVulkanGpu plain(context,scale),ahead(context,scale);
+    uint32_t seed=12345;auto random=[&](int n){seed=seed*1664525u+1013904223u;return int((seed>>8)%uint32_t(n));};
+    std::vector<int> vram(1024*512);for(int& p:vram)p=random(65536);plain.set(vram.data());ahead.set(vram.data());
+    const int state[]={0x20000,0,0,0,2560,0,240,0};std::vector<uint32_t> a(320*240*scale*scale),b(a);std::vector<int> x(vram),y(vram);
+    auto field=[&](std::initializer_list<NativeVulkanGpu*> targets){
+        std::vector<int> words;
+        for(int i=0;i<40;i++){int env[7]={0,(random(3)<<7)|random(16)|(random(4)<<5),0,0,1023|(511<<10),0,random(3)};auto xy=[&]{return random(400)|(random(300)<<16);};
+            std::vector<int> p;if(i&1)p={int(0x2c808080)|(random(2)<<25),xy(),random(65536),xy(),random(65536)|(env[1]<<16),xy(),random(65536),xy(),random(65536)};else p={int(0x30000000)|random(1<<24),xy(),random(1<<24),xy(),random(1<<24),xy()};
+            words.push_back(int(p.size()));words.insert(words.end(),p.begin(),p.end());words.insert(words.end(),env,env+7);}
+        const int color=random(1<<24),at=random(300)|(random(200)<<16),from=random(500)|(random(200)<<16),to=(512+random(300))|(random(200)<<16),size=(1+random(100))|((1+random(100))<<16);std::vector<int> data(64);for(int& v:data)v=int(uint32_t(random(65536))<<16)|random(65536);
+        for(auto* gpu:targets){gpu->batch(words.data(),int(words.size()));gpu->fill(color,at,size);gpu->copy(from,to,size,0);gpu->upload(data.data(),64,0,at&1023,(at>>16)&511,16,128,0);gpu->batch(words.data(),int(words.size()));}
+    };
+    for(int i=0;i<12;i++){
+        field({&plain,&ahead});ahead.hold(false);for(int n=0;n<=i%3;n++)field({&ahead});if(i%4==1)ahead.read(y.data());ahead.capture(state,b.data());ahead.hold(true);
+        if(i%3==2){plain.read(x.data());ahead.read(y.data());assert(x==y);}
+        plain.capture(state,a.data());ahead.capture(state,b.data());assert(a==b);
+    }
+    plain.wait();ahead.wait();std::printf("Runahead %dx%s: 12 fields put back exactly.\n",scale,ordered?" ordered":"");
+}
+// Texture filtering: the console's own picture is untouched, flat pictures stay exact, both drawing paths agree, and
+// bilinear is the four nearest texels weighted by distance.
+void filtering(Device& device,int scale){
+    auto context=device.context;context.orderedColor=false;NativeVulkanGpu gpu(context,scale);std::vector<int> vram(1024*512);Raster reference{vram.data(),nullptr};
+    // 8-bit texture at (512,0), 32 by 32 texels, with entry 0 transparent; palette at (0,480).
+    auto index=[](int u,int v){return (u*7+v*13+(u*v)/3)%9;};auto entry=[](int i){return i?(i*3)|((31-i*2)<<5)|((i*5%32)<<10):0;};
+    for(int v=0;v<32;v++)for(int u=0;u<32;u+=2)vram[v*1024+512+u/2]=index(u,v)|index(u+1,v)<<8;for(int i=0;i<256;i++)vram[480*1024+i]=entry(i);gpu.set(vram.data());
+    const int W=128*scale,H=128*scale,state[]={0,0,0,0,1280,0,128,0};std::vector<uint32_t> pictures[2][3],flat[3];
+    for(int path=0;path<2;path++)for(int mode=0;mode<3;mode++){
+        // Path 1 checks the mask bit, which sends it through the ordered compute shader.
+        int env[7]={0,(1<<7)|8,0,0,1023|(511<<10),0,path?2:0};auto quad=[&](int size,int texels){int clut=(480<<6)<<16,at=8|8<<16;
+            std::vector<int> p={int(0x2d808080),at,clut,at+size,texels|(env[1]<<16),at+(size<<16),texels<<8,at+size+(size<<16),texels|texels<<8},words={int(p.size())};words.insert(words.end(),p.begin(),p.end());words.insert(words.end(),env,env+7);
+            gpu.fill(0,0,512|(256<<16));for(int y=0;y<256;y++)std::fill_n(vram.begin()+y*1024,512,0);reference.e=env;reference.polygon(p.data(),0x2d);gpu.batch(words.data(),int(words.size()));};
+        psxTextureFilter=mode;quad(96,31);pictures[path][mode].resize(W*H);gpu.capture(state,pictures[path][mode].data());compare(gpu,vram,"native picture under texture filtering");
+        if(!path){quad(31,31);flat[mode].resize(W*H);gpu.capture(state,flat[mode].data());}
+    }
+    psxTextureFilter=0;assert(flat[0]==flat[1]&&flat[0]==flat[2]);unsigned changed=0,checked=0,differ=0;
+    for(int mode=0;mode<3;mode++)for(int i=0;i<W*H;i++){bool same=true;for(int k=0;k<24;k+=8)same&=std::abs((int(pictures[0][mode][i]>>k)&255)-(int(pictures[1][mode][i]>>k)&255))<=9;differ+=!same;} // 9: one step of the 5-bit colour.
+    for(int y=0;y<96*scale;y++)for(int x=0;x<96*scale;x++){
+        const uint32_t near=pictures[1][0][(y+8*scale)*W+x+8*scale]&0xffffff,got=pictures[1][1][(y+8*scale)*W+x+8*scale]&0xffffff;const double s=double(x)*31/(96*scale)+0.5,t=double(y)*31/(96*scale)+0.5; // The console rounds coordinates to the nearest texel.
+        changed+=near!=got;assert(!near==!got);assert(!near==!(pictures[1][2][(y+8*scale)*W+x+8*scale]&0xffffff));
+        // Away from texel borders, the diagonal between the two triangles and the edges, where rounding may pick another texel.
+        const double fs=s-std::floor(s),ft=t-std::floor(t);if(!near||fs<0.05||fs>0.95||ft<0.05||ft>0.95||std::abs(x+y-96*scale)<4*scale||s<1||t<1||s>29||t>29)continue;
+        const int u0=int(std::floor(s-0.5)),v0=int(std::floor(t-0.5));double sum[3]{},total=0;
+        for(int j=0;j<2;j++)for(int i=0;i<2;i++){int c=entry(index(u0+i,v0+j));double w=(i?s-0.5-u0:u0+1.5-s)*(j?t-0.5-v0:v0+1.5-t);if(!c)continue;for(int k=0;k<3;k++)sum[k]+=((c>>(k*5))&31)*w;total+=w;}
+        for(int k=0;k<3;k++)assert(std::abs((int(got>>(16-k*8))&255)/8-sum[k]/total)<=1.35);checked++;
+    }
+    assert(changed>unsigned(96*96*scale*scale)/3&&checked>1000&&differ<unsigned(3*W*H)/200);std::printf("Texture filtering %dx: %u pixels smoothed, %u match bilinear, flat pictures and the native picture unchanged (%u of three pictures' pixels differ between drawing paths).\n",scale,changed,checked,differ);
+}
+int main(){std::setvbuf(stdout,nullptr,_IONBF,0);try{footprints();{Device device;raster(device,1);raster(device,2);raster(device,3);for(int scale=2;scale<=5;scale++){downsampling(device,scale);precision(device,scale);filtering(device,scale);}for(int scale:{1,2,4}){runahead(device,scale,false);runahead(device,scale,true);}fastRaster(device);}if(validationErrors)throw std::runtime_error(std::to_string(validationErrors)+" Vulkan validation errors");return 0;}catch(const std::exception& error){std::fprintf(stderr,"FAIL: %s\n",error.what());return 1;}}

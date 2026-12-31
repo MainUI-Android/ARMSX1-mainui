@@ -18,8 +18,13 @@ public class HardwareRasterizer implements AutoCloseable,FrameGenerationTarget {
     public HardwareRasterizer(int scale){this(scale,false);}
     protected HardwareRasterizer(int scale,boolean deferred){if(!NativeRasterizer.AVAILABLE)throw new IllegalStateException("Native GPU unavailable");if(scale<1||scale>5)throw new IllegalArgumentException("Internal scale must be 1–5");this.scale=scale;if(!deferred)handle=create(scale);}
     boolean nativeVulkan(){return false;}
-    void drawBatch(int[] words){batchNative(handle,words);}
+    final void drawBatch(int[] words){drawBatch(words,null);}
+    /** corners: PGXP precision, four per primitive (pgxp_vertices.h), or null. */
+    void drawBatch(int[] words,int[] corners){batchNative(handle,words,corners);}
     void readVram(int[] out){readNative(handle,out);}
+    /** Runahead: false keeps VRAM (and its enhanced copy) aside on the GPU, true puts it back. */
+    void hold(boolean putBack){holdNative(handle,putBack);}
+    private static native void holdNative(long handle,boolean putBack);
     void setVram(int[] in){setNative(handle,in);}
     void setDisplayVram(int[] in,int[] state,long revision){setDisplayNative(handle,in,state,revision);}
     void fill(int color,int xy,int wh){fillNative(handle,color,xy,wh);}
@@ -48,6 +53,16 @@ public class HardwareRasterizer implements AutoCloseable,FrameGenerationTarget {
     private static native String frameGenerationErrorNative(long handle);
     private static native void setVsyncNative(long handle,boolean enabled);
     private static native boolean presentBlackNative(long handle,Surface surface);
+    /** mode 0 off, 1 box, 2 adaptive; target is the resolution to average down to, in multiples of the console's.
+     *  Display only and shared by both renderers; takes effect with the next picture shown. */
+    public static void configureDownsample(int mode,int target){if(NativeRasterizer.AVAILABLE)configureDownsampleNative(mode,target);}
+    private static native void configureDownsampleNative(int mode,int target);
+    /** Turn the finished picture clockwise by quarter turns, and pace pictures to the screen or not. Applies from the next picture. */
+    public static void configureOutput(int turns,boolean vsync){if(NativeRasterizer.AVAILABLE)configureOutputNative(turns,vsync);}
+    /** 0 nearest, 1 bilinear, 2 edge-directed; textures on 3D surfaces drawn above 1x, from the next triangle on. */
+    public static void configureTextureFilter(int mode){if(NativeRasterizer.AVAILABLE)configureTextureFilterNative(mode);}
+    private static native void configureTextureFilterNative(int mode);
+    private static native void configureOutputNative(int turns,boolean vsync);
     void configureDisplay(float aspect,boolean stretch,boolean integerScale){configureDisplayNative(handle,aspect,stretch,integerScale);}
     void configureWindow(float[] window){configureWindowNative(handle,window[0],window[1],window[2],window[3]);}
     private static native void configureWindowNative(long handle,float x,float y,float width,float height);
@@ -56,7 +71,7 @@ public class HardwareRasterizer implements AutoCloseable,FrameGenerationTarget {
     private static native long create(int scale);
     private static native void destroy(long handle);
     private static native void verifyComputePathNative(long handle);
-    private static native void batchNative(long handle,int[] commands);
+    private static native void batchNative(long handle,int[] commands,int[] corners);
     private static native void readNative(long handle,int[] vram);
     private static native void setNative(long handle,int[] vram);
     private static native void setDisplayNative(long handle,int[] vram,int[] state,long revision);

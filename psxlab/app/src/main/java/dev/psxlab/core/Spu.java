@@ -23,6 +23,10 @@ public final class Spu {
     Spu(Bus bus){this(bus,true);}
     Spu(Bus bus,boolean nativeExecution){this.bus=bus;nativeCore=nativeExecution && NativeCore.AVAILABLE?new NativeSpu(bus):null;for(int i=0;i<24;i++)voices[i]=new Voice();}
     public boolean nativeExecution(){return nativeCore!=null;}
+    byte[] snapshotNative(byte[] into){return nativeCore==null?new byte[0]:nativeCore.snapshot(into);}
+    /** Runahead: samples are made as always but go nowhere. */
+    private boolean silent;
+    void silence(boolean on){silent=on;outputCount=0;}
     byte[] snapshotNative(){return nativeCore==null?new byte[0]:nativeCore.snapshot();}
     /** Sound RAM (512 KiB) for diagnostic captures; read-only, any thread while the VM is paused. */
     public byte[] snapshotRam(){return nativeCore!=null?nativeCore.ram():ram.clone();}
@@ -31,7 +35,7 @@ public final class Spu {
     void restoreNative(byte[] bytes){if(nativeCore==null){if(bytes.length!=0)throw new IllegalArgumentException("State requires native SPU");}else nativeCore.restore(bytes);outputCount=0;nativeCounters();}
     private void nativeCounters(){if(nativeCore==null)return;frames=nativeCore.counter(0);nonzeroFrames=nativeCore.counter(1);decodedBlocks=nativeCore.counter(2);keyOns=nativeCore.counter(3);manualLoopWrites=nativeCore.counter(4);protectedLoopStarts=nativeCore.counter(5);cdNonzeroFrames=nativeCore.counter(6);cdMixedFrames=nativeCore.counter(7);}
     public void setAudioSink(AudioSink sink){this.sink=sink;outputCount=0;}
-    public void flushAudio(){nativeCounters();if(outputCount>0 && sink!=null)sink.samples(output,outputCount);outputCount=0;}
+    public void flushAudio(){nativeCounters();if(outputCount>0 && sink!=null && !silent)sink.samples(output,outputCount);outputCount=0;}
     public String diagnostic(){nativeCounters();return "SPU: "+frames+" frames, "+nonzeroFrames+" nonzero, "+decodedBlocks+" ADPCM blocks, "+keyOns+" key-ons, "+manualLoopWrites+" loop writes, "+protectedLoopStarts+" protected loop starts, "+cdMixedFrames+" CD mixed frames";}
     /** Read-only observation, called on the emulation thread only while diagnostic logging is on.
      * An active envelope is not proof of audible dialogue; identify actual PCM activity separately. */
@@ -105,6 +109,9 @@ public final class Spu {
     static int clamp(int value){return Math.max(-32768,Math.min(32767,value));}
     private static int mul(int a,int b){return (int)(((long)a*b)>>15);}
     private int flags(int index){return registers[index]|(registers[index+1]&255)<<16;}
+    /** Host option: drop the echo from the output. The reverb unit still runs, since games can see its sound memory. */
+    private static volatile boolean reverbMuted;
+    public static void muteReverb(boolean mute){if(mute==reverbMuted)return;reverbMuted=mute;if(NativeCore.AVAILABLE)NativeSpu.muteReverb(mute);}
     private int sample(int cd){
         int control=registers[0xd5];
         noiseTimer-=4+((control>>>8)&3);
@@ -152,6 +159,7 @@ public final class Spu {
             // Zero insertion and FIR reconstruction, rather than holding each wet sample twice.
             reverbFilter.output(halfRate?reverbLeft:0,halfRate?reverbRight:0);
             wetLeft=reverbFilter.up(0);wetRight=reverbFilter.up(1);reverbFilter.advance();
+            if(reverbMuted)wetLeft=wetRight=0;
         }
         mainLeft.update(registers[0xc0]);mainRight.update(registers[0xc1]);
         left=mul(clamp(left+mul(wetLeft,(short)registers[0xc2])),mainLeft.level);right=mul(clamp(right+mul(wetRight,(short)registers[0xc3])),mainRight.level);

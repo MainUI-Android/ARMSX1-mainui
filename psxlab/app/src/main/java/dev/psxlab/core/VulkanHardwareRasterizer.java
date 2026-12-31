@@ -14,8 +14,9 @@ final class VulkanHardwareRasterizer extends HardwareRasterizer {
 
     VulkanHardwareRasterizer(int scale,VulkanPresenter output){super(scale,true);this.output=output;nativeGpu=createNative(output.nativeHandle(),scale);}
     @Override boolean nativeVulkan(){return compatibility==null;}
-    @Override void drawBatch(int[] words){if(compatibility!=null)compatibility.drawBatch(words);else batchNative(nativeGpu,words);}
+    @Override void drawBatch(int[] words,int[] corners){if(compatibility!=null)compatibility.drawBatch(words,corners);else batchNative(nativeGpu,words,corners);}
     @Override void readVram(int[] out){if(compatibility!=null)compatibility.readVram(out);else readNative(nativeGpu,out);}
+    @Override void hold(boolean putBack){if(compatibility!=null)compatibility.hold(putBack);else holdNative(nativeGpu,putBack);}
     @Override void setVram(int[] in){if(compatibility!=null)compatibility.setVram(in);else setNative(nativeGpu,in);}
     @Override void setDisplayVram(int[] in,int[] state,long revision){if(compatibility!=null)compatibility.setDisplayVram(in,state,revision);else setNative(nativeGpu,in);}
     @Override void fill(int color,int xy,int wh){if(compatibility!=null)compatibility.fill(color,xy,wh);else fillNative(nativeGpu,color,xy,wh);}
@@ -55,8 +56,9 @@ final class VulkanHardwareRasterizer extends HardwareRasterizer {
 
     private static native long createNative(long output,int scale);
     private static native void destroyNative(long gpu);
-    private static native void batchNative(long gpu,int[] words);
+    private static native void batchNative(long gpu,int[] words,int[] corners);
     private static native void readNative(long gpu,int[] pixels);
+    private static native void holdNative(long gpu,boolean putBack);
     private static native void setNative(long gpu,int[] pixels);
     private static native void fillNative(long gpu,int color,int xy,int wh);
     private static native void copyNative(long gpu,int from,int to,int wh,int mask);

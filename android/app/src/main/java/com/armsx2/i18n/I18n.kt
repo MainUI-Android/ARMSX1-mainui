@@ -335,7 +335,7 @@ val EN: Map<String, String> = mapOf(
     "app.library.recents.desc" to "Show the Recently Played section on the library home screen.",
     "app.library.collections" to "Collections",
     "app.library.letterBar" to "A–Z bar",
-    "app.library.letterBar.desc" to "Tap or drag the letters beside your library to jump to a title, or press L1 for the next letter and R1 to go back. Picking a letter sorts the library by title.",
+    "app.library.letterBar.desc" to "Tap or drag the letters beside your library to jump to a title, or press R1 for the next letter and L1 to go back. Picking a letter sorts the library by title.",
     "app.library.collections.desc" to "Show the Collections row on the library home screen.",
     "app.library.gridNames.desc" to "Show each game's name under its cover in grid view.",
     "app.library.opacity" to "Library opacity",
@@ -491,12 +491,12 @@ val EN: Map<String, String> = mapOf(
     "app.toolbarPosition" to "Library toolbar",
     "app.toolbarPosition.top" to "Top",
     "app.toolbarPosition.bottom" to "Bottom",
-    "app.launcherRotation" to "Screen rotation for the launcher",
+    "app.launcherRotation" to "Menu Screen Orientation",
     "app.launcherRotation.device" to "Device",
     "app.launcherRotation.landscape" to "Landscape",
     "app.launcherRotation.portrait" to "Portrait",
     "app.launcherRotation.auto" to "Auto",
-    "app.launcherRotation.desc" to "Rotation for the launcher/library only. Games use Emulation Screen Orientation in Video settings independently.",
+    "app.launcherRotation.desc" to "Orientation of the library and menus. Games have their own: Game Screen Orientation in Video settings.",
     // --- common actions ---
     "action.play" to "Play",
     "action.resume" to "Resume",
@@ -601,10 +601,7 @@ val EN: Map<String, String> = mapOf(
     "backend.driver.installing" to "Installing…",
     "backend.driver.loadingList" to "Loading driver list…",
     "backend.driver.systemVulkan" to "System Vulkan driver",
-    "backend.driver.systemGl" to "System OpenGL driver",
-    "backend.driver.angleSubtitle" to "GLES-on-Vulkan · non-Adreno GPUs",
     "backend.driver.use" to "Use",
-    "backend.glDriver.label" to "OpenGL Driver",
     "backend.glDriver.description" to "Choose how the OpenGL renderer runs. ANGLE translates OpenGL ES to Vulkan with a bundled driver. Helps on non-Adreno GPUs (Mali / Xclipse / PowerVR) whose native OpenGL driver is weak or buggy. Restart the game to apply.",
     "backend.gpuDriver.description" to "Replace the system Vulkan driver with Mesa Turnip or another Adreno driver. Recommended for Adreno-6XX devices on stale OEM drivers.",
     "backend.gpuDriver.label" to "GPU Driver",
@@ -613,7 +610,6 @@ val EN: Map<String, String> = mapOf(
     "backend.renderer.software" to "Software",
     "common.off" to "Off",
     "common.on" to "On",
-    "fixes.dithering.label" to "Dithering",
     "fixes.zoom.label" to "Display Zoom",
     "fixes.zoom.desc" to "Zooms into the picture so it fills more of the screen, trimming all four edges equally so nothing stretches. 100% is off. Use this instead of the manual crops below for a quick, even zoom on tablets and modern screens; while it's above 100% the manual crops are ignored.",
     "fixes.crop.header" to "Overscan Crop",
@@ -1301,6 +1297,9 @@ val EN: Map<String, String> = mapOf(
     "ra.filter.unlocked" to "Unlocked",
     "ra.filter.locked" to "Locked",
     "ra.filter.missable" to "Missable",
+    "ra.proxy.title" to "Using a proxy app",
+    "ra.proxy.desc" to "RetroAchievements, including your sign-in, goes through another app on this device (%s), not straight to the website. If you didn't set this up, use the normal server.",
+    "ra.proxy.off" to "Use normal server",
     "ra.server.reset" to "Reset achievements server",
     "ra.server.reset.desc" to "Clears a custom/offline server override. Fixes sign-in failing with 'No response'.",
     "settings.search.placeholder" to "Search settings…",
@@ -1337,7 +1336,7 @@ val EN: Map<String, String> = mapOf(
     "ra.options.unlockSound" to "Achievement unlock sound",
     "ra.options.unlockSound.default" to "Default: tap to choose a custom sound (e.g. Xbox 360)",
     "ra.options.unlockNotifications" to "Unlock Notifications",
-    "ra.options.unlockNotifications.desc" to "Show a popup when you unlock an achievement.",
+    "ra.options.unlockNotifications.desc" to "Show pop-ups for your sign-in, the game and each achievement you unlock.",
     "ra.status.loading.body" to "Fetching achievement list.",
     "ra.status.loading.title" to "Loading…",
     "ra.status.noAchievements.body" to "This game has no RetroAchievements set, or the title isn't recognised.",
@@ -1378,11 +1377,11 @@ val EN: Map<String, String> = mapOf(
     "renderer.customAspect.label" to "Custom Aspect Ratio",
     "renderer.customAspect.description" to "Width divided by height, used when Display Mode (or FMV Aspect) is set to Custom. 1.78 is 16:9, 2.22 is 20:9, 2.17 is 19.5:9.",
     "renderer.orientation.autoRotate" to "Auto-Rotate",
-    "renderer.orientation.description" to "Game and BIOS screen orientation, independent of the launcher/library. Landscape works even when the phone is locked to portrait. Device follows Android's rotation setting. Returning to the library restores its orientation.",
+    "renderer.orientation.description" to "Orientation of games and the BIOS. The library and menus have their own: Menu Screen Orientation. Landscape works even when the phone is locked to portrait. Device follows Android's rotation setting. Returning to the library restores its orientation.",
     "renderer.orientation.global" to "Use global",
     "savestate.autoLoad.cardChanged" to "State not loaded: the memory card has changed. Your current card was kept. Load the state manually to review the warning.",
     "renderer.orientation.device" to "Device",
-    "renderer.orientation.label" to "Emulation Screen Orientation",
+    "renderer.orientation.label" to "Game Screen Orientation",
     "renderer.portraitPosition.label" to "Portrait Render Position",
     "renderer.portraitPosition.top" to "Top",
     "renderer.portraitPosition.center" to "Center",
@@ -1448,7 +1447,7 @@ val EN: Map<String, String> = mapOf(
     "renderer.shaderPack.starting" to "Starting…",
     "renderer.upscale.description" to "Internal resolution. Higher values are sharper but can expose game-specific bloom or alignment artifacts.",
     "renderer.upscale.label" to "Upscale",
-    "renderer.vsync.description" to "Sync presentation to the display refresh: less tearing/smoother, slightly more latency. Restart the game to apply.",
+    "renderer.vsync.description" to "Present in step with the screen's refresh. Off can reduce latency, but some frames may never be seen.",
     "savestate.autoLoadOnBoot" to "Auto-load last state on boot",
     "savestate.autoSaveInterval.description" to "Save automatically while you play, so a crash or a flat battery costs at most this much progress. It writes the same auto-save slot as the option above, so your numbered slots stay yours. Saving pauses the game for a moment, so a short interval is felt; 5 minutes is a good starting point.",
     "savestate.autoSaveInterval.every" to "Every %d min",
@@ -1704,14 +1703,11 @@ val EN: Map<String, String> = mapOf(
     "renderer.gpuBackend.description" to
         "How the finished frame is PRESENTED, separate from the rasteriser below, which is what " +
         "draws it. OpenGL ES draws straight to the surface via EGL and skips the CPU copy the " +
-        "software path does; ANGLE runs that same path on Google's GLES-on-Vulkan translator, " +
-        "which is worth trying when a device's own GLES driver is weak or buggy. Falls back " +
+        "software path does. Falls back " +
         "automatically if a backend is unavailable. The in-game Display tab shows which one is " +
         "actually running.",
     "renderer.gpuBackend.software" to "Software",
-    "renderer.gpuBackend.sdlAccel" to "SDL accel",
     "renderer.gpuBackend.systemGl" to "OpenGL ES (system)",
-    "renderer.gpuBackend.angle" to "OpenGL ES (ANGLE)",
     "renderer.gpuBackend.vulkan" to "Vulkan",
     "renderer.hwRasterizer.label" to "Hardware rasterizer",
     "renderer.hwRasterizer.description" to
@@ -1720,19 +1716,10 @@ val EN: Map<String, String> = mapOf(
         "The CPU fallback can reduce speed, especially above 1x. Restart the game to apply.",
     "renderer.pgxp.label" to "PGXP geometry precision",
     "renderer.pgxp.description" to
-        "Reduces polygon wobble and texture warping using tracked GTE vertices. Enables the " +
-        "hardware rasterizer, with a CPU fallback when the GPU path is unavailable. The CPU " +
-        "fallback can reduce speed; start at 1x resolution. Some games may have visual glitches. " +
-        "Off by default. Restart the game after changing this setting.",
-    "renderer.maskBit.label" to "GPU mask bit",
-    "renderer.maskBit.description" to
-        "Honour the PlayStation's draw-mask exactly like real hardware. Games that use it (Silent " +
-        "Hill's light and darkness compositing is the classic case) render wrong without it; " +
-        "games that don't use it are completely unaffected. Leave on.",
-    "renderer.dither.label" to "Authentic dithering",
-    "renderer.dither.description" to
-        "Dither only when the game asks for it, exactly like real hardware. Off forces dithering " +
-        "onto everything, including images the game wanted clean. Leave on.",
+        "Steadies wobbling 3D models and straightens textures that bend on walls and floors, by " +
+        "keeping the precision the console throws away. Needs an internal resolution of 2x or " +
+        "higher; it changes nothing at 1x. Some games may show small gaps or glitches: turn it " +
+        "off for those. Off by default. Changes show straight away.",
     "renderer.widescreenHack.label" to "Widescreen hack",
     "renderer.widescreenHack.description" to
         "Widens the 3D camera so the world FILLS a 16:9 screen instead of being stretched into " +
@@ -1745,7 +1732,8 @@ val EN: Map<String, String> = mapOf(
         "Smooths the low-resolution textures on 3D surfaces. Bilinear blends the four nearest " +
         "texels: softest, and the cheapest. xBR-style blends only ALONG detected edges and stays " +
         "sharp across them, which keeps hand-drawn texture art from turning to mush. 2D sprites, " +
-        "text and the HUD are left pixel-exact either way. Hardware rasterizer only.",
+        "text and the HUD are left pixel-exact either way. Works when the internal resolution is " +
+        "above 1x.",
     "renderer.textureFilter.nearest" to "Nearest",
     "renderer.textureFilter.bilinear" to "Bilinear",
     "renderer.textureFilter.xbr" to "xBR-style",
@@ -1783,7 +1771,7 @@ val EN: Map<String, String> = mapOf(
         "Loads VRAM-write replacements from the replacements folder below. " +
         "PNG names must use vram-write- followed by the 32-character content hash. " +
         "Old psxe texture packs use a different format and are not interchangeable. " +
-        "Hardware OpenGL, ANGLE and Vulkan support this; software rendering does not.",
+        "Hardware OpenGL and Vulkan support this; software rendering does not.",
     "renderer.textureDump.label" to "Dump textures",
     "renderer.textureDump.description" to
         "Writes eligible VRAM uploads as hashed PNGs in dump/. Repaint an image without " +
@@ -1802,26 +1790,21 @@ val EN: Map<String, String> = mapOf(
     "renderer.textureDir.placeholder" to "Automatic (per game)",
     "renderer.downsample.label" to "Downsampling",
     "renderer.downsample.description" to
-        "Renders at the internal resolution above, then averages blocks of pixels back down before " +
-        "showing them. That is what removes the jagged, sparkly edges upscaling leaves behind: " +
-        "you pay the full cost of the high resolution and get a cleaner picture rather than a " +
-        "bigger one. The factor has to divide the internal resolution evenly; anything else steps " +
-        "down to the nearest one that does.",
-    "renderer.downsample.active" to "Active: internal resolution is %sx.",
+        "Draws at the internal resolution, then smooths the picture down before showing it, which " +
+        "removes jagged, sparkling edges. Box averages everything evenly. Adaptive smooths only " +
+        "edges and busy textures, leaving flat 2D art and text sharp. Changes show straight away. " +
+        "Videos and screenshots are not affected.",
+    "renderer.downsampleScale.label" to "Downsample to",
+    "renderer.downsampleScale.description" to
+        "The resolution to smooth down to. 1× looks closest to the original console; higher keeps " +
+        "more detail and smooths less.",
+    "renderer.downsample.active" to "Available: internal resolution is %s×.",
     "renderer.downsample.inactive" to
-        "Needs the hardware rasterizer with internal resolution above 1x; it does nothing as " +
-        "things are set now.",
+        "Does nothing as things are set now: turn on the hardware rasterizer and set the internal " +
+        "resolution above %s×.",
     "renderer.lineDetect.label" to "Line detection",
     "renderer.lineDetect.quads" to "Quads",
     "renderer.lineDetect.basic" to "Basic",
-    "renderer.deinterlace.label" to "Deinterlacing",
-    "renderer.deinterlace.description" to
-        "Auto uses the normal interlaced output. Force progressive disables interlacing " +
-        "in the core; some games force their original mode for compatibility. Legacy Bob/Adaptive " +
-        "settings use Auto because those old-engine filters are not available in this core.",
-    "renderer.deinterlace.weave" to "Weave",
-    "renderer.deinterlace.bob" to "Bob",
-    "renderer.deinterlace.adaptive" to "Adaptive",
     "renderer.overscan.label" to "Overscan crop",
     "renderer.overscan.description" to
         "A TV hid the outermost few percent of the picture, so games left junk there: a black " +
@@ -1833,8 +1816,7 @@ val EN: Map<String, String> = mapOf(
     "renderer.rotation.label" to "Display rotation",
     "renderer.rotation.description" to
         "Turns the picture clockwise. Useful for vertical shooters and for handhelds mounted " +
-        "sideways; the image is rotated, the controls are not. Works on OpenGL, ANGLE, " +
-        "Vulkan and software presentation, including shader output.",
+        "sideways; the image is rotated, the controls are not.",
     "renderer.internalRes.label" to "Internal resolution",
     "renderer.hdPreset.label" to "HD rendering preset",
     "renderer.hdPreset.native" to "Native (1×)",
@@ -1883,21 +1865,13 @@ val EN: Map<String, String> = mapOf(
         "guessing from a bursty load. Needs Android 13 or newer and does nothing below it. May " +
         "raise power draw and heat, and can be worth nothing on a device whose governor is " +
         "already aggressive. A/B it yourself on a scene that will not hold full speed.",
-    "renderer.affinity.label" to "CPU affinity",
-    "renderer.affinity.description" to
-        "EXPERIMENTAL, off by default. Restricts the emulation thread to a group of CPU cores. " +
-        "The performance cores are detected from the device's own clock table, not assumed. " +
-        "Android's scheduler usually places the thread well on its own, so Off is still the " +
-        "recommendation; this is for the devices where it does not.",
-    "renderer.affinity.performanceCores" to "Performance cores",
-    "renderer.affinity.allCores" to "All cores",
-    "renderer.affinity.fastestCore" to "Fastest core",
     "renderer.verticalSync.label" to "Vertical sync",
     "renderer.verticalSync.description" to
-        "Present in step with the display refresh. Off can reduce latency at the cost of tearing.",
-    "renderer.bilinear.label" to "Bilinear filtering",
+        "Present in step with the screen's refresh. Off can reduce latency, but some frames may never " +
+        "be seen. Frame generation, black frame insertion and shader subframes always keep it on.",
+    "renderer.bilinear.label" to "Smooth scaling",
     "renderer.bilinear.description" to
-        "Smooths the scaled output instead of using nearest-neighbour pixels.",
+        "Smooths the finished picture as it is scaled up to the screen. Off shows sharp, square pixels.",
     "renderer.integerScaling.label" to "Integer scaling",
     "renderer.integerScaling.description" to
         "Scale by a whole number only, so every emulated pixel becomes an exact block instead of " +
@@ -1917,10 +1891,6 @@ val EN: Map<String, String> = mapOf(
     "renderer.customRatio.description" to
         "Width divided by height, currently %.3f. Values outside %.1f–%.1f are ignored by the core " +
         "rather than clamped, so an out-of-range entry keeps the previous ratio.",
-    "renderer.wideUpscale.label" to "Widescreen output height",
-    "renderer.wideUpscale.description" to
-        "Desktop window height for the 16:9 path; no effect on Android, and not an " +
-        "internal-resolution upscale.",
     "renderer.debugPanel.label" to "Performance overlay",
     "renderer.debugPanel.description" to "Show live performance text during gameplay. Minimal shows FPS/speed, Full shows all readings, and Custom uses the choices below. Uses the same mode as the quick menu; hidden while menus are open.",
     "overlay.osd.customHelp" to "Choose the readings to display in Custom mode. Enable at least one; turning them all off leaves the overlay hidden.",
@@ -1934,19 +1904,12 @@ val EN: Map<String, String> = mapOf(
     "perf.section.device" to "Device",
     "perf.section.speed" to "Speed",
     "perf.section.cpu" to "CPU",
-    "perf.section.gpu" to "Graphics",
-    "perf.section.latency" to "Latency and frame pacing",
+    "perf.section.latency" to "Input delay",
     "overlay.toggle.gpuPrimitives" to "GPU (primitives, fill)",
     "overlay.toggle.frameTimes" to "Frame times",
     "overlay.toggle.deviceUsage" to "Device CPU / GPU / RAM",
     // In-game pause menu (Display / Fixes panes), the same PS1 rows in short form.
     "renderer.vsync.label" to "VSync",
-    "fixes.dithering.description" to
-        "Gate dithering the way the console does. Off is the faster approximation.",
-    "fixes.maskBit.label" to "Accurate mask bit",
-    "fixes.maskBit.description" to
-        "Honour the GPU's mask/semi-transparency bit exactly. Fixes some flicker and shadow " +
-        "artefacts.",
     "fixes.integerScaling.description" to "Not implemented in the PlayStation core yet.",
 
     // --- Emulation tab ---
@@ -2034,7 +1997,7 @@ val EN: Map<String, String> = mapOf(
     "perf.rewind.label" to "Rewind",
     "perf.rewind.description" to
         "Hold the Rewind button (bind it under Settings › Hotkeys) to run the game backwards. " +
-        "Costs memory, not speed: the current setting keeps %s of save states in RAM, and nothing " +
+        "Costs memory more than speed: the current setting keeps up to %s in RAM, and nothing " +
         "at all is allocated while this is off. Applies immediately.",
     "perf.rewindBuffer.label" to "Rewind buffer",
     "perf.rewindBuffer.description" to
@@ -2071,20 +2034,11 @@ val EN: Map<String, String> = mapOf(
         "Mirror the stereo image. For headsets or wiring that came out reversed.",
     "audio.bufferMs.label" to "Audio buffer",
     "audio.bufferMs.description" to
-        "Bigger is more resistant to crackle and dropouts, at the cost of latency. 20 ms is the " +
-        "cadence-safe default. Applies on next launch.",
-    "audio.skipReverb.label" to "Lightweight audio (skip reverb)",
+        "How much sound is kept ready in advance. Bigger resists crackle and dropouts; smaller makes " +
+        "sound follow the picture more closely. Bluetooth adds its own delay on top.",
+    "audio.skipReverb.label" to "Turn off reverb",
     "audio.skipReverb.description" to
-        "Bypass the SPU reverb network to save CPU on weak devices. Removes all echo and room " +
-        "ambience from games that use it. Applies on next launch.",
-    "audio.backend.label" to "Audio backend",
-    "audio.backend.description" to
-        "OpenSL ES is the compatibility path and the default: it is the only backend that needs " +
-        "nothing from SDL's Java layer, which this app does not run. AAudio can be lower latency " +
-        "but is experimental here; the core falls back to OpenSL ES on its own if it cannot be " +
-        "brought up safely. Applies on next launch.",
-    "audio.backend.openSles" to "OpenSL ES",
-    "audio.backend.aaudio" to "AAudio",
+        "Leaves out the echo and room ambience that games add to their sound.",
     "audio.background.label" to "Keep playing in the background",
     "audio.background.description" to
         "Off (recommended): switching the screen off or leaving the app pauses the game and stops " +
@@ -2143,12 +2097,6 @@ val EN: Map<String, String> = mapOf(
     "advanced.quiet.description" to
         "Silence all log output regardless of the level above. The core treats this as the inverse " +
         "of Enable logging.",
-    "advanced.expansionRom.label" to "Expansion ROM",
-    "advanced.expansionRom.description" to
-        "settings.toml [paths].expansion_rom: an optional EXP1 ROM image.",
-    "advanced.defaultExe.label" to "Default PS-X executable",
-    "advanced.defaultExe.description" to
-        "settings.toml [paths].default_psx_exe: booted when no disc is given.",
     "advanced.settingsFile.label" to "Settings file",
     "advanced.settingsFile.description" to
         "The TOML this whole screen writes. The core re-reads it on every launch.",
@@ -2233,5 +2181,4 @@ val EN: Map<String, String> = mapOf(
     "settings.tabs.moving" to "Moving tab",
     "quickmenu.reorder.hint" to "Move with directions · Release, then A to save · B to cancel",
     "action.done" to "Done",
-    "pacing.diagnostic.instructions" to "Reproduce the same battle in A, then B, at the same resolution. Save a diagnostic report immediately after each run in Settings → App. The report labels actual display timestamps as unavailable if the driver cannot supply them. Do not enable broad debug logging, BFI or heavy shaders for the baseline comparison.",
 )

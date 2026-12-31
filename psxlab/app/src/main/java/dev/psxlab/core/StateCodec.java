@@ -10,38 +10,49 @@ final class StateCodec {
     static {
         // recompile only says which CPU core the settings picked for this session.
         skip(Cpu.class,"nativeCpu","bus","gte","overclock","recompile");
-        skip(Bus.class,"nativeMemory","latchEvent","instructionWords","instructionValid","gpu","dma","mdec","spu","timers","cdrom","sio0","nativeCores","bios");
+        skip(Bus.class,"nativeMemory","heldMemory","latchEvent","instructionWords","instructionValid","gpu","dma","mdec","spu","timers","cdrom","sio0","nativeCores","bios");
         // Frame generation is host presentation only (planner history, worker flags, the software sink), never machine state.
         // ignoredLogged only remembers which ignored commands were already written to the log.
-        skip(Gpu.class,"ignoredLogged","frameGeneration","frameGenerationEnabled","frameGenerationLimit","frameGenerationFailure","generatedPresented","frameGenerationCadence","frameGenerationMultiple","frameGenerationPal","frameGenerationActive","cpuFrameGeneration","softwareFrameSink","presentsWaiting","generationBehind","generatedSkipped","replayRecorder","replayDisplay","replayFrame","textures","presentedWindow","windowHardware","windowVulkan","textureConfiguration","textureStatus","textureMetrics","nextNativeSnapshot","lastNativeTiming","performanceEnabled","performanceTriangles","performanceRectangles","performanceLines","performance","journal","worker","raster","hardware","hardwareDrawing","internalScale","presentationMode","renderer","failure","diagnosticsEnabled","diagnosticQueueWait","diagnosticDraw","diagnosticScanout","vulkan","readSynchronized","softwareVramRevision","vulkanFrames","highRefresh","presentationDecision","presentationRate","shaderAspect","blackPresented","shaderSubframes","displayVsync","baseVulkanOutput","shaderPresenterFailed","displayStretch","displayInteger","displayCrop","staleTopLines","baseRenderer","shaderPresenterError","workerTid","primitives","queueFullNanos","drawNanos","displayWaitNanos","displayConvertNanos","displayPresentNanos","displayPresentCpuNanos","displays","worstPresent","vramDirty","readbackSyncs","readbackSkips","readbackWaitNanos","slowReadback","failureReported","submittedDrawBatches","batchedPrimitives");
+        skip(Gpu.class,"heldVram","held","heldReads","packetSources","drawSources","wordSource","ignoredLogged","frameGeneration","frameGenerationEnabled","frameGenerationLimit","frameGenerationFailure","generatedPresented","frameGenerationCadence","frameGenerationMultiple","frameGenerationPal","frameGenerationActive","cpuFrameGeneration","softwareFrameSink","presentsWaiting","generationBehind","generatedSkipped","replayRecorder","replayDisplay","replayFrame","textures","presentedWindow","windowHardware","windowVulkan","textureConfiguration","textureStatus","textureMetrics","nextNativeSnapshot","lastNativeTiming","performanceEnabled","performanceTriangles","performanceRectangles","performanceLines","performance","journal","worker","raster","hardware","hardwareDrawing","internalScale","presentationMode","renderer","failure","diagnosticsEnabled","diagnosticQueueWait","diagnosticDraw","diagnosticScanout","vulkan","readSynchronized","softwareVramRevision","vulkanFrames","highRefresh","presentationDecision","presentationRate","shaderAspect","blackPresented","shaderSubframes","displayVsync","baseVulkanOutput","shaderPresenterFailed","displayStretch","displayInteger","displayCrop","staleTopLines","baseRenderer","shaderPresenterError","workerTid","primitives","queueFullNanos","drawNanos","displayWaitNanos","displayConvertNanos","displayPresentNanos","displayPresentCpuNanos","displays","worstPresent","vramDirty","readbackSyncs","readbackSkips","readbackWaitNanos","slowReadback","failureReported","submittedDrawBatches","batchedPrimitives");
         skip(Dma.class,"traceTransfers","traceSequence","performanceEnabled","performanceWords","journal","linkedYields","linkedLastAddress","linkedLastHeader");
-        skip(Spu.class,"nativeCore","sink","output");
+        skip(Spu.class,"nativeCore","silent","sink","output");
         skip(Gte.class,"nativeCore","widescreen","projectionScale");
         skip(NativeGte.class,"projectionScale");
         skip(ReferenceGte.class,"projectionScale");
         skip(Mdec.class,"nativeIdct","dcOnlyBlocks","nativeIdctBlocks");
         skip(CdRom.class,"disc","xaSink","recentCommands","recentWrites","lastMediaError","cddaSectors","cddaFrames","dataSectors","lostSectors","overwrittenReads","lastLostLba","lastOverwriteLba");
-        skip(SerialPad.class,"state");
+        skip(SerialPad.class,"state","reloadPolls");
+        // Whether a multitap is plugged in is a setting, like the controller types.
+        skip(Sio0.class,"taps");
         // changedFrame only tells the host which frame its change callback is about.
         skip(MemoryCard.class,"data","changed","changedFrame");
     }
-    private static void skip(Class<?> type,String... names){SKIP.put(type.getName(),new HashSet<>(Arrays.asList(names)));}
-    private static List<Field> fields(Class<?> c){
+    private static void skip(Class<?> type,String... names){SKIP.put(type.getName(),new HashSet<>(java.util.Arrays.asList(names)));}
+    /** Runahead asks for every device's fields each frame; looking them up is the slow part. */
+    private static final Map<Class<?>,List<Field>> FIELDS=new java.util.concurrent.ConcurrentHashMap<>();
+    private static List<Field> fields(Class<?> c){return FIELDS.computeIfAbsent(c,StateCodec::findFields);}
+    private static List<Field> findFields(Class<?> c){
         ArrayList<Field> result=new ArrayList<>();
         for(Field f:c.getDeclaredFields())if(!Modifier.isStatic(f.getModifiers()) && !f.isSynthetic() && !f.getName().equals("bus") && !f.getName().equals("traceSink") && !SKIP.getOrDefault(c.getName(),Collections.emptySet()).contains(f.getName())){f.setAccessible(true);result.add(f);}
         result.sort(Comparator.comparing(Field::getName));return result;
     }
     static final class Node {final int kind;String type;Object scalar;ArrayList<Node> items;TreeMap<String,Node> fields;Node(int k){kind=k;}}
-    static Node capture(Object value)throws ReflectiveOperationException,IOException{
+    /** Where an in-memory snapshot keeps its large arrays (kind 10); such nodes are never written to a file. */
+    interface Arrays {Held keep(Object live);}
+    interface Held {void into(Object target);}
+    /** Arrays below this many elements are copied whole into their node. */
+    static final int LARGE=4096;
+    static Node capture(Object value)throws ReflectiveOperationException,IOException{return capture(value,null);}
+    static Node capture(Object value,Arrays pages)throws ReflectiveOperationException,IOException{
         if(value==null)return new Node(0);
         Node n;
         if(value instanceof Integer){n=new Node(1);n.scalar=value;}else if(value instanceof Long){n=new Node(2);n.scalar=value;}else if(value instanceof Boolean){n=new Node(3);n.scalar=value;}
         else if(value instanceof Byte){n=new Node(4);n.scalar=value;}else if(value instanceof Short){n=new Node(5);n.scalar=value;}else if(value instanceof String){n=new Node(6);n.scalar=value;}
-        else if(value.getClass().isArray()){n=new Node(7);Class<?> component=value.getClass().getComponentType();n.type=component.getName();if(component.isPrimitive()){n.scalar=Array.newInstance(component,Array.getLength(value));System.arraycopy(value,0,n.scalar,0,Array.getLength(value));}else{n.items=new ArrayList<>();for(int i=0;i<Array.getLength(value);i++)n.items.add(capture(Array.get(value,i)));}}
-        else if(value instanceof ArrayDeque<?>){n=new Node(8);n.items=new ArrayList<>();for(Object item:(ArrayDeque<?>)value)n.items.add(capture(item));}
+        else if(value.getClass().isArray()){n=new Node(7);Class<?> component=value.getClass().getComponentType();n.type=component.getName();if(component.isPrimitive()&&pages!=null&&Array.getLength(value)>=LARGE){n=new Node(10);n.scalar=pages.keep(value);}else if(component.isPrimitive()){n.scalar=Array.newInstance(component,Array.getLength(value));System.arraycopy(value,0,n.scalar,0,Array.getLength(value));}else{n.items=new ArrayList<>();for(int i=0;i<Array.getLength(value);i++)n.items.add(capture(Array.get(value,i),pages));}}
+        else if(value instanceof ArrayDeque<?>){n=new Node(8);n.items=new ArrayList<>();for(Object item:(ArrayDeque<?>)value)n.items.add(capture(item,pages));}
         else{
             if(!value.getClass().getName().startsWith("dev.psxlab.core."))throw new IOException("Unsupported state object "+value.getClass().getName());
-            n=new Node(9);n.type=value.getClass().getName();n.fields=new TreeMap<>();for(Field f:fields(value.getClass()))n.fields.put(f.getName(),capture(f.get(value)));
+            n=new Node(9);n.type=value.getClass().getName();n.fields=new TreeMap<>();for(Field f:fields(value.getClass()))n.fields.put(f.getName(),capture(f.get(value),pages));
         }
         return n;
     }
@@ -79,6 +90,7 @@ final class StateCodec {
     @SuppressWarnings({"unchecked","rawtypes"})
     static Object apply(Node n,Object existing)throws ReflectiveOperationException,IOException{
         if(n.kind==0)return null;if(n.kind<=6)return n.scalar;
+        if(n.kind==10){((Held)n.scalar).into(existing);return existing;}
         if(n.kind==7){
             if(n.scalar!=null){int count=Array.getLength(n.scalar);Object out=existing!=null && existing.getClass()==n.scalar.getClass() && Array.getLength(existing)==count?existing:Array.newInstance(n.scalar.getClass().getComponentType(),count);System.arraycopy(n.scalar,0,out,0,count);return out;}
             Class<?> component;
@@ -117,12 +129,15 @@ final class StateCodec {
         // States from before the SIO1 model (13 November 2026): the port was not emulated, so
         // it is left as the machine has it, unconfigured.
         if(existing instanceof Bus && !n.fields.containsKey("sio1"))n.fields.put("sio1",capture(((Bus)existing).sio1));
+        // States from before the multitap: its extra pads are as this machine has them, and idle.
+        if(existing instanceof Sio0)for(Field f:fields(Sio0.class))
+            if(Set.of("extraPads","tapNext","tapSlot","tapStep","tapMode").contains(f.getName())&&!n.fields.containsKey(f.getName()))n.fields.put(f.getName(),capture(f.get(existing)));
         if(n.type.equals("dev.psxlab.core.Gpu")){
             // The old submission scratch buffer was smaller. Preserve its words
             // while expanding it to the current capacity; it contains no host handles.
             Node batch=n.fields.get("drawBatch");
             if(batch!=null && batch.kind==7 && batch.scalar instanceof int[] && ((int[])batch.scalar).length==512)
-                batch.scalar=Arrays.copyOf((int[])batch.scalar,2048);
+                batch.scalar=java.util.Arrays.copyOf((int[])batch.scalar,2048);
         }
         // Saved fields this engine does not have are dropped. They are host values that builds saved
         // by mistake (the GPU worker's thread id, frame generation, Gpu.ignoredLogged,

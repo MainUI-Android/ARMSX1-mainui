@@ -28,6 +28,9 @@ public final class ArmSxBackend {
     /** True from "ready" until the session ends, so cheat changes are announced only during play. */
     private volatile boolean sessionReady;
     public void osdListener(java.util.function.BiConsumer<String,String> listener){osd=listener==null?(kind,detail)->{}:listener;}
+    private volatile RumbleOutput.Sink rumble=(player,large,small)->{};
+    /** Called on the emulation thread when a game changes a pad's motors; levels are 0-255. */
+    public void rumbleListener(RumbleOutput.Sink listener){rumble=listener==null?(player,large,small)->{}:listener;}
     private void osd(String kind,String detail){try{osd.accept(kind,detail);}catch(RuntimeException error){journal.error("osd.notice",error);}}
     private void cardEvent(int slot,int state,String detail){
         String kind=state==CardStorage.SAVING?"memory_card.saving":state==CardStorage.SAVED?"memory_card.saved":"memory_card.failed";
@@ -45,7 +48,9 @@ public final class ArmSxBackend {
     }
     private final Object gate=new Object();
     private final ConcurrentLinkedQueue<Runnable> commands=new ConcurrentLinkedQueue<>();
-    private final PadState[] pads={new PadState(),new PadState()};
+    private final PadState[] pads=new PadState[8];
+    {for(int i=0;i<pads.length;i++)pads[i]=new PadState();}
+    private final RumbleOutput motors=new RumbleOutput(pads.length);
     /** Developer rolling trace; null unless the deeptrace.on flag file exists in the log folder. */
     private volatile DeepTrace deepTrace;
     private final StartupTiming startupTiming=new StartupTiming(2048);
@@ -121,9 +126,9 @@ public final class ArmSxBackend {
     private Restore restart;
     private final ArrayDeque<String> events=new ArrayDeque<>();
     private volatile Map<String,String> options=Map.of();
-    private volatile int aspectOverride=-1,volumeOverride=-1,presentationModeOverride=-1,presentationMultipleOverride=2,cropOverride=-1;
+    private volatile int aspectOverride=-1,presentationModeOverride=-1,presentationMultipleOverride=2,cropOverride=-1;
     private volatile float customAspectOverride,fastSpeedOverride=-1,outputAspect=4f/3f;
-    private volatile Boolean stretchOverride,integerOverride,mutedOverride,wideOverride;
+    private volatile Boolean stretchOverride,integerOverride,wideOverride;
     private volatile boolean outputStretch,outputInteger;
     private static float decimal(String value,float fallback){try{float result=Float.parseFloat(value);return Float.isFinite(result)?result:fallback;}catch(Exception e){return fallback;}}
     public void displayAspect(int mode){aspectOverride=mode;updateDisplay();}
@@ -143,7 +148,8 @@ public final class ArmSxBackend {
     private volatile float projectionAspect=4f/3f;
     public void widescreenHack(boolean enabled){wideOverride=enabled;updateProjection();}
     private void updateProjection(){
-        float aspect=outputStretch&&surfaceWidth>0&&surfaceHeight>0?(float)surfaceWidth/surfaceHeight:outputAspect;
+        boolean sideways=(outputSettings().turns()&1)!=0;
+        float aspect=outputStretch&&surfaceWidth>0&&surfaceHeight>0?(sideways?(float)surfaceHeight/surfaceWidth:(float)surfaceWidth/surfaceHeight):outputAspect;
         boolean enabled=widescreenEnabled();boolean changed=Gte.projectionScale(enabled,aspect)!=Gte.projectionScale(enabled,projectionAspect);
         projectionAspect=aspect;
         Cpu target=cpu;if(active&&(changed||target!=null&&target.gte.projectionScale()!=Gte.projectionScale(enabled,aspect))){commands.add(()->{if(cpu!=null)cpu.gte.setWidescreen(enabled,aspect);});wake();}
@@ -163,10 +169,37 @@ public final class ArmSxBackend {
     public void stereo(int layout,int strength,int popOut){stereoOverride=true;configureStereo(layout,strength,popOut);}
     private static void configureStereo(int layout,int strength,int popOut){StereoDepth.configure(layout,Math.max(0,Math.min(100,strength))*0.0005f,Math.max(0,Math.min(100,popOut))/100f);}
     public static String stereoStatus(){return StereoDepth.status();}
+    /** How the finished picture reaches the screen; boot values come from settings.toml [video]. */
+    public record OutputOptions(boolean vsync,boolean smooth,int degrees){
+        /** Clockwise quarter turns; anything but a multiple of 90 degrees stays upright. */
+        int turns(){return degrees%90==0?Math.floorMod(degrees/90,4):0;}
+    }
+    private volatile OutputOptions outputOptions;
+    public void outputOptions(OutputOptions value){outputOptions=value;updatePresentation();updateProjection();}
+    private OutputOptions outputSettings(){
+        OutputOptions live=outputOptions;if(live!=null)return live;
+        return new OutputOptions(Boolean.parseBoolean(options.getOrDefault("video.vsync","true")),Boolean.parseBoolean(options.getOrDefault("video.smooth_scaling","true")),(int)decimal(options.get("video.display_rotation"),0));
+    }
+    private volatile int downsampleOverride=Integer.MIN_VALUE,downsampleScaleOverride=1;
+    /** Live change from the settings screens: mode as in settings.toml (0 off, -1 adaptive, above 0 box), scale the resolution to average down to. */
+    public void downsample(int mode,int scale){downsampleScaleOverride=scale;downsampleOverride=mode;updatePresentation();}
+    static int downsampleMode(int setting){return setting==0?0:setting<0?2:1;}
+    private volatile Boolean pgxpOverride;
+    /** Live change of PGXP geometry precision; only pictures drawn above 1x show it. */
+    public void geometryPrecision(boolean enabled){pgxpOverride=enabled;Pgxp.configure(enabled);}
+    private volatile int textureFilterOverride=-1;
+    /** 0 nearest, 1 bilinear, 2 edge-directed ("xbr"). */
+    public void textureFilter(int mode){if(active){textureFilterOverride=mode;HardwareRasterizer.configureTextureFilter(mode);}}
     private void updatePresentation(){
+        int filter=textureFilterOverride;HardwareRasterizer.configureTextureFilter(filter>=0?filter:switch(options.getOrDefault("video.texture_filter","nearest")){case "bilinear"->1;case "xbr"->2;default->0;});
+        Boolean precise=pgxpOverride;Pgxp.configure(precise!=null?precise:Boolean.parseBoolean(options.getOrDefault("video.pgxp","false")));
+        boolean liveDownsample=downsampleOverride!=Integer.MIN_VALUE;
+        HardwareRasterizer.configureDownsample(downsampleMode(liveDownsample?downsampleOverride:(int)decimal(options.get("video.downsample"),0)),liveDownsample?downsampleScaleOverride:(int)decimal(options.get("video.downsample_scale"),1));
         if(!stereoOverride)configureStereo(switch(options.getOrDefault("video.stereo_layout","off")){case "auto"->1;case "half"->2;case "full"->3;default->0;},(int)decimal(options.get("video.stereo_strength"),40),(int)decimal(options.get("video.stereo_pop_out"),0));
         int mode=presentationModeOverride>=0?presentationModeOverride:switch(options.getOrDefault("video.frame_presentation","off")){case "bfi"->1;case "shader_subframes"->2;default->0;};
         int multiple=presentationModeOverride>=0?presentationMultipleOverride:(int)decimal(options.get("video.presentation_multiplier"),2);
+        // Black frames, shader subframes and in-between pictures are timed by the screen, so they keep vsync on.
+        OutputOptions output=outputSettings();HardwareRasterizer.configureOutput(output.turns(),output.vsync()||mode!=0||frameGenerationEnabled());
         Gpu target=gpu;if(target!=null){target.configurePresentation(mode,multiple,displayRefreshHz,!fast&&!blocked());target.configureFrameGeneration(frameGenerationEnabled(),frameGenerationLimit());}
     }
     private final Cheats cheats=new Cheats();
@@ -220,13 +253,58 @@ public final class ArmSxBackend {
         journal.event(EngineLog.INFO,"states.identity",Map.of("game_id",stateId,"adopted_legacy_slots",adopted));
     }
     public void shadersChanged(){if(active&&blocked()){commands.add(()->{if(gpu!=null)gpu.prepareShaders();});wake();}}
-    public void audioVolume(int volume){volumeOverride=volume;updateAudio();}
-    public void audioMuted(boolean muted){mutedOverride=muted;updateAudio();}
+    /** The Audio settings, live. Boot values come from settings.toml [audio]. */
+    public record AudioOptions(int volume,boolean muted,int fastVolume,boolean muteFast,boolean swapChannels,boolean skipReverb,int bufferMs){}
+    private volatile AudioOptions audioOptions;
+    public void audioOptions(AudioOptions value){audioOptions=value;updateAudio();wake();}
+    private AudioOptions audioSettings(){
+        AudioOptions live=audioOptions;if(live!=null)return live;
+        return new AudioOptions((int)decimal(options.get("audio.volume"),100),flag("audio.muted"),(int)decimal(options.get("audio.fast_forward_volume"),100),flag("audio.mute_fast_forward"),
+                flag("audio.swap_channels"),flag("audio.skip_reverb"),(int)decimal(options.get("audio.latency_ms"),AudioClockPacer.DEFAULT_MS));
+    }
+    private boolean flag(String key){return Boolean.parseBoolean(options.getOrDefault(key,"false"));}
     public void fastForwardSpeed(float speed){fastSpeedOverride=Float.isFinite(speed)?speed:DEFAULT_FAST_SPEED;updateAudio();}
     /** Live speed limit from the settings screens; settings.toml [runtime] carries it at boot. */
     public void speedLimits(boolean frameLimit,int speedPercent,int fpsLimit){frameLimitOverride=frameLimit;speedPercentOverride=speedPercent;fpsLimitOverride=fpsLimit;updateAudio();wake();}
     private volatile Boolean frameLimitOverride=null;
     private volatile int speedPercentOverride=-1,fpsLimitOverride=-1;
+    private volatile Integer frameSkipOverride;
+    /** Pictures left out at normal speed: 0 none, 1-5 between each two shown, -1 only when the device falls behind. */
+    public void frameSkip(int mode){if(active)frameSkipOverride=Math.max(-1,Math.min(5,mode));}
+    private int frameSkip(){Integer live=frameSkipOverride;return live!=null?live:Math.max(-1,Math.min(5,(int)decimal(options.get("runtime.frame_skip"),0)));}
+    private volatile int runaheadOverride=-1;
+    /** Fields played ahead, silently, for the picture shown: it answers a press that much sooner. 0 is off. */
+    public void runahead(int fields){if(active)runaheadOverride=Math.max(0,Math.min(RunAhead.MAXIMUM,fields));}
+    private int runahead(){int live=runaheadOverride;return live>=0?live:Math.max(0,Math.min(RunAhead.MAXIMUM,(int)decimal(options.get("emulation.runahead"),0)));}
+    /** {on, seconds, moments per second}, or null for the settings the game started with. */
+    private volatile int[] rewindOptions;
+    private volatile boolean rewindHeld;
+    /** The running machine's history while rewind is on; stepped on the VM thread only. */
+    private volatile RewindBuffer history;
+    /** The VM loop still has to line its clocks up with a machine that jumped back. */
+    private boolean rewound;
+    public void rewind(boolean on,int seconds,int frequency){if(active)rewindOptions=new int[]{on?1:0,seconds,frequency};}
+    public void rewindHeld(boolean held){rewindHeld=held&&active;wake();}
+    public void rewindStep(){if(!active)return;commands.add(()->{if(gpu!=null)stepBack();});wake();}
+    public long rewindMomentBytes(){RewindBuffer h=history;return h==null?0:h.bytesPerMoment();}
+    public long rewindBytesHeld(){RewindBuffer h=history;return h==null?0:h.bytesHeld();}
+    private int[] rewindOptions(){int[] live=rewindOptions;return live!=null?live:new int[]{Boolean.parseBoolean(options.get("emulation.rewind"))?1:0,(int)decimal(options.get("emulation.rewind_seconds"),10),(int)decimal(options.get("emulation.rewind_frequency"),2)};}
+    /** Once per field: start, stop or feed the history as the setting says. */
+    private void recordHistory(){
+        int[] wanted=rewindOptions();RewindBuffer h=history;
+        if(wanted[0]==0){history=null;return;}
+        if(h==null)history=h=new RewindBuffer(REWIND_BUDGET);
+        h.configure(wanted[1],wanted[2],nominalFps);
+        try{h.field(cpu,bus,gpu);}catch(IOException e){error(e);h.clear();}
+    }
+    /** A third of the heap leaves the app itself its room; Ps1Settings shows the same ceiling. */
+    private static final long REWIND_BUDGET=Math.min(384L<<20,Runtime.getRuntime().maxMemory()/3);
+    private void stepBack(){
+        RewindBuffer h=history;if(h==null||pendingMedia!=null)return;
+        try{if(!h.stepBack(cpu,bus,gpu))return;}catch(IOException e){error(e);h.clear();return;}
+        rewound=true;Surface target=surface;
+        if(target!=null&&target.isValid())gpu.restorePresentation(target,outputSettings().smooth(),frame->{if(frame!=null)draw(target,frame);});
+    }
     /**
      * Guest speed outside fast-forward: 1 is normal, 0 unlimited. Speed limit off runs unlimited;
      * otherwise Emulation speed sets the pace (10-1000%). An FPS cap, when set, is a ceiling on
@@ -243,16 +321,15 @@ public final class ArmSxBackend {
     }
     /** Matches the frontend default; settings.toml normally always carries the user's value. */
     private static final float DEFAULT_FAST_SPEED=4;
-    private boolean muteFast(){return fast&&Boolean.parseBoolean(options.getOrDefault("audio.mute_fast_forward","false"));}
+    private boolean muteFast(){return fast&&audioSettings().muteFast();}
     private float fastSpeed(){float configured=fastSpeedOverride>=0?fastSpeedOverride:decimal(options.get("runtime.fast_forward_speed"),DEFAULT_FAST_SPEED);return configured<=0?0:Math.max(1,Math.min(16,configured));}
     private void updateAudio(){
         // Fast-forward's tempo, else the speed limit's: audio keeps up with a faster game; below
         // normal speed it plays at its own pitch (the output cannot slow down), with gaps.
         AudioOutput output=audio;if(output==null)return;float limited=normalSpeed();output.setFastForwardTempo(fast?(muteFast()?1:fastSpeed()):(limited==0||limited>1?limited:1));
-        boolean muted=mutedOverride!=null?mutedOverride:Boolean.parseBoolean(options.getOrDefault("audio.muted","false"));
-        float normal=volumeOverride>=0?volumeOverride:decimal(options.get("audio.volume"),100);
-        float volume=fast?decimal(options.get("audio.fast_forward_volume"),100):normal;
-        output.setGain(muted||muteFast()?0:volume/100f);
+        AudioOptions settings=audioSettings();
+        output.setGain(settings.muted()||muteFast()?0:(fast?settings.fastVolume():settings.volume())/100f);
+        output.setSwapChannels(settings.swapChannels());output.setTargetFrames(AudioClockPacer.targetFrames(settings.bufferMs()));Spu.muteReverb(settings.skipReverb());
     }
     private record Restore(byte[] state,String disc,int discIndex,String identity,CompletableFuture<Boolean> ready) {}
     private static final class Media implements AutoCloseable {
@@ -474,7 +551,7 @@ public final class ArmSxBackend {
                 // Keep one graphics API attached to a retained Android Surface. Software
                 // still rasterizes on the CPU; its finished pixels use the texture presenter.
                 try(Gpu graphics=mode==0&&scale==1&&!selected.hardware()?new Gpu(true,false):new Gpu(true,mode,scale,selected.hardware())){
-                    gpu=graphics;capturedGraphicsClocks=-1;displayGpu=graphics;gpu.setJournal(journal);gpu.setSoftwareFrameSink(this::draw);ShaderChain.backend(mode);updateDisplay();updatePresentation();clearSurface();gpu.prepareShaders();configurePads();bus=new Bus(gpu,pads[0]);bus.dma.setJournal(journal);bus.sio0.setPad(1,pads[1]);bus.loadBios(bios);
+                    gpu=graphics;capturedGraphicsClocks=-1;displayGpu=graphics;gpu.setJournal(journal);gpu.setSoftwareFrameSink(this::draw);ShaderChain.backend(mode);updateDisplay();updatePresentation();clearSurface();gpu.prepareShaders();configurePads();bus=new Bus(gpu,pads[0]);bus.dma.setJournal(journal);connectPads();bus.loadBios(bios);
                     try(CardStorage cards=new CardStorage(new File(root,"cards"),bus,this::cardEvent,CardStorage.DEFAULT_QUIET_MILLIS)){
                         String mounted=restore==null?discPath:restore.disc();
                         media=mounted.isEmpty()?null:openMedia(mounted,restore==null?0:restore.discIndex(),restore==null||restore.state()==null);
@@ -496,7 +573,8 @@ public final class ArmSxBackend {
                                 achievementMachine(media,restore!=null&&restore.state()!=null);
                                 // A save-state load restarts this machine; announce settings once per launch, cheats every start.
                                 if(!sessionReady)announceSettings();sessionReady=true;if(cheats.armedCount()>0)announceCheats();
-                                try{loop(output);}catch(Exception failure){lastFailureCpuContext=cpu.diagnostic();journal.event(EngineLog.FATAL,"runtime.cpu_context",Map.of("cpu",lastFailureCpuContext,"exception",failure.toString(),"guest_clocks",cpu.instructions));throw failure;}finally{try{lastAudio=output.diagnostic();}catch(IllegalStateException ignored){}saveGraphicsCapture("stop");}
+                                history=null;rewound=false;
+                                try{loop(output);}catch(Exception failure){lastFailureCpuContext=cpu.diagnostic();journal.event(EngineLog.FATAL,"runtime.cpu_context",Map.of("cpu",lastFailureCpuContext,"exception",failure.toString(),"guest_clocks",cpu.instructions));throw failure;}finally{history=null;motors.stop(rumble);try{lastAudio=output.diagnostic();}catch(IllegalStateException ignored){}saveGraphicsCapture("stop");}
                             }finally{audio=null;bus.cdrom.setTraceSink(null);bus.spu.setTraceSink(null);guestAudioTracing=false;bus.spu.setAudioSink(null);cpu.closeNative();}
                         }finally{if(media!=null){media.close();media=null;}if(pendingMedia!=null){pendingMedia.close();pendingMedia=null;}}
                     }finally{clearSurface();}
@@ -579,8 +657,8 @@ public final class ArmSxBackend {
     private boolean blocked(){Surface target=surface;return paused||audioSuspended||presentationSuspended||target==null||!target.isValid();}
     private void loop(AudioOutput output)throws Exception{try(FrameHints hints=new FrameHints(context)){loop(output,hints);}}
     private void loop(AudioOutput output,FrameHints hints)throws Exception{
-        FastForwardPacer fastPacer=new FastForwardPacer();
-        FrameRateMeter frameRate=new FrameRateMeter();AudioAwareFramePacer pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime());long last=gpu.vblanks,measured=System.nanoTime();boolean wasBlocked=false,wasFast=false;float wasNormal=1;EngineLog.Frame diagnosticFrame=null;long perfCpu=0,perfEpoch=0;
+        FastForwardPacer fastPacer=new FastForwardPacer();FrameSkip frameSkip=new FrameSkip();RunAhead runner=null;boolean cannotRunAhead=false;
+        FrameRateMeter frameRate=new FrameRateMeter();AudioAwareFramePacer pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime(),output.targetFrames());int audioTarget=output.targetFrames();long last=gpu.vblanks,measured=System.nanoTime();boolean wasBlocked=false,wasFast=false;float wasNormal=1;EngineLog.Frame diagnosticFrame=null;long perfCpu=0,perfEpoch=0;
         // Frame work excludes pacing sleeps and blocked waits; the GPU worker joins once it has started.
         long workStarted=System.nanoTime();int[] hintThreads=null;
         // Report timeline: each frame's emulation time, plus per-row baselines for the counters below.
@@ -595,15 +673,23 @@ public final class ArmSxBackend {
             Runnable job;while((job=commands.poll())!=null)job.run();if(stop||restart!=null)break;
             updateGuestAudioTracing();
             if(blocked()){
+                if(!wasBlocked)motors.stop(rumble);
                 if(!wasBlocked)saveGraphicsCapture("pause");
-                if(!wasBlocked&&surface!=null&&surface.isValid()&&gpu.presentationNeedsRestore()){Surface target=surface;gpu.restorePresentation(target,true,frame->{if(frame!=null)draw(target,frame);});}
+                if(!wasBlocked&&surface!=null&&surface.isValid()&&gpu.presentationNeedsRestore()){Surface target=surface;gpu.restorePresentation(target,outputSettings().smooth(),frame->{if(frame!=null)draw(target,frame);});}
                 output.setPaused(true);fastPacer.reset();wasBlocked=true;fps=0;diagnosticFrame=null;journal.leaveFrame();synchronized(gate){gate.wait(10);}continue;
             }
-            if(wasBlocked){workStarted=System.nanoTime();timeline.resume(workStarted);lastFrameAt=0;performance.reset();perfCpu=perfEpoch=0;output.setPaused(muteFast());pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime());measured=System.nanoTime();frameRate.reset();wasBlocked=false;}
-            if(fast!=wasFast){timeline.incident(System.nanoTime(),"fast-forward "+(fast?"on, speed "+(fastSpeed()==0?"unlimited":fastSpeed()+"x")+(muteFast()?", muted":""):"off"));bus.spu.flushAudio();bus.spu.setAudioSink(muteFast()?null:(pcm,count)->{int audible=0;for(int i=0;i<count;i++)if(pcm[i]!=0)audible++;nonzero+=audible;output.samples(pcm,count);});updateAudio();output.setPaused(muteFast());pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime());wasFast=fast;frameRate.reset();}
+            if(rewindHeld&&history!=null&&pendingMedia==null){
+                // Twice the speed of play; the paused branch below puts the clocks and the sound right again on release.
+                if(!wasBlocked)motors.stop(rumble);
+                output.setPaused(true);fastPacer.reset();wasBlocked=true;diagnosticFrame=null;journal.leaveFrame();stepBack();
+                synchronized(gate){gate.wait(Math.max(16,500/Math.max(1,Math.min(8,rewindOptions()[2]))));}continue;
+            }
+            if(rewound){rewound=false;last=gpu.vblanks;causeBase=causeCounters(0);frameEmulation=frameEmulationCpu=0;achievementMachine(media,true);}
+            if(wasBlocked){workStarted=System.nanoTime();timeline.resume(workStarted);lastFrameAt=0;performance.reset();perfCpu=perfEpoch=0;output.setPaused(muteFast());pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime(),output.targetFrames());measured=System.nanoTime();frameRate.reset();wasBlocked=false;}
+            if(fast!=wasFast){timeline.incident(System.nanoTime(),"fast-forward "+(fast?"on, speed "+(fastSpeed()==0?"unlimited":fastSpeed()+"x")+(muteFast()?", muted":""):"off"));bus.spu.flushAudio();bus.spu.setAudioSink(muteFast()?null:(pcm,count)->{int audible=0;for(int i=0;i<count;i++)if(pcm[i]!=0)audible++;nonzero+=audible;output.samples(pcm,count);});updateAudio();output.setPaused(muteFast());pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime(),output.targetFrames());wasFast=fast;frameRate.reset();}
             if(pendingMedia!=null&&cpu.instructions>=insertAt){
                 Media previous=media;media=pendingMedia;pendingMedia=null;
-                bus.cdrom.insertReplacement(media.disc);
+                bus.cdrom.insertReplacement(media.disc);RewindBuffer old=history;if(old!=null)old.clear();
                 if(previous!=null)try{previous.close();}catch(IOException e){journal.error("cd.close_previous",e);}
                 mediaTextures();
                 timeline.incident(System.nanoTime(),"disc changed: "+discLayout(media));
@@ -615,13 +701,14 @@ public final class ArmSxBackend {
             cpu.configureProfiling(journal.enabled());
             if(diagnosticFrame==null)diagnosticFrame=journal.frame(cpu.instructions,cpu.pc);
             long emulationStarted=System.nanoTime(),emulationCpu=threadCpu();try(EngineLog.Span span=journal.begin("cpu.runToFrame",EngineLog.TRACE)){cpu.runToFrame(100000);}DeepTrace activeTrace=deepTrace;if(activeTrace!=null)activeTrace.onVm(bus.gpu.vblanks,cpu,bus,pads[0].get().pressed());frameEmulation+=System.nanoTime()-emulationStarted;frameEmulationCpu+=threadCpu()-emulationCpu;pcSamples.add(cpu.pc);guestClocks=cpu.instructions;lastPc=cpu.pc;if(perfStarted!=0)perfCpu+=System.nanoTime()-perfStarted;
-            if(gpu.vblanks==last)continue;last=gpu.vblanks;if(achievements)Achievements.frame(bus.achievementMemory(),bus.ram,bus.scratchpadView(),cheats.armedCount()>0);cheats.apply(bus);if(diagnosticFrame!=null)diagnosticFrame.cpuDone(cpu.instructions,cpu.pc);
+            if(gpu.vblanks==last)continue;last=gpu.vblanks;recordHistory();int[] beam=gpu.beamWindow();for(PadState pad:pads)pad.tickPointer(beam);motors.update(pads,System.nanoTime(),rumble);if(achievements)Achievements.frame(bus.achievementMemory(),bus.ram,bus.scratchpadView(),cheats.armedCount()>0);cheats.apply(bus);if(diagnosticFrame!=null)diagnosticFrame.cpuDone(cpu.instructions,cpu.pc);
             long flushStarted=ticket!=0?System.nanoTime():0;
             long devicesStarted=System.nanoTime(),devicesCpu=threadCpu();try(EngineLog.Span span=journal.begin("cpu.flush_devices",EngineLog.DEBUG)){bus.flushClocks();bus.spu.flushAudio();}frameEmulation+=System.nanoTime()-devicesStarted;frameEmulationCpu+=threadCpu()-devicesCpu;
             if(flushStarted!=0)perfCpu+=System.nanoTime()-flushStarted;
             long paceStarted=diagnosticFrame==null&&ticket==0?0:System.nanoTime(),buffered=output.bufferedFrames();
             float normal=normalSpeed();
-            if(normal!=wasNormal){if(normal==1)pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime());updateAudio();wasNormal=normal;frameRate.reset();}
+            if(normal!=wasNormal){if(normal==1)pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime(),output.targetFrames());updateAudio();wasNormal=normal;frameRate.reset();}
+            if(output.targetFrames()!=audioTarget){audioTarget=output.targetFrames();pacer=new AudioAwareFramePacer(cpu.instructions,System.nanoTime(),audioTarget);}
             boolean accelerating=fast||normal!=1;if(!accelerating)fastPacer.reset();
             float pacedSpeed=fast?fastSpeed():normal;
             long frameWork=System.nanoTime()-workStarted;rowBuffered=Math.min(rowBuffered,buffered);
@@ -648,13 +735,20 @@ public final class ArmSxBackend {
             if(target!=null&&target.isValid()){
                 boolean trace=traceStartup;long requested=trace?System.nanoTime():0,clock=cpu.instructions;
                 boolean everyField=!accelerating&&gpu.requiresEveryFieldPresentation();
-                boolean presentFrame=everyField||(accelerating?fastPacer.present(System.nanoTime(),displayRefreshHz):fastPacer.presentNormally());
+                // Asked every field so its count keeps step; black frames and in-betweens need every field shown.
+                boolean wanted=accelerating||frameSkip.show(frameSkip(),frameWork,(long)(1e9/Math.max(1,nominalFps)));
+                boolean presentFrame=everyField||wanted&&(accelerating?fastPacer.present(System.nanoTime(),displayRefreshHz):fastPacer.presentNormally());
                 if(!presentFrame&&!accelerating)rowSkipped++;
                 java.util.function.Consumer<Gpu.Frame> completedFrame=frame->{try{long drawing=ticket==0?0:System.nanoTime();if(frame!=null)draw(target,frame);long completed=System.nanoTime();
                     if(ticket!=0){Gpu.Performance p=graphics.performance();performance.completed(ticket,completed,measuredCpu,measuredIdle,p.presentNanos()+(frame==null?0:completed-drawing),new PerformanceStatistics.Sample(clocks,triangles,rectangles,lines,mdec,sectors,dma,activeVoices,p.width(),p.height(),p.scale()));}
                     frames++;float rate=frameRate.completed(completed);if(!Float.isNaN(rate)&&!stop&&!paused&&!audioSuspended&&!presentationSuspended&&surface==target)fps=rate;if(trace)startupTiming.record(clock,requested,completed);}finally{if(presentFrame&&!everyField)fastPacer.presentationComplete();}};
-                if(presentFrame)gpu.requestSurfaceFrame(target,true,completedFrame,submitted);
-                else gpu.completeFrameWithoutPresentation(completedFrame,submitted,accelerating?"fast_forward_skip":"display_backpressure");
+                // After the pacing wait, so the fields played ahead see the buttons as late as possible.
+                int ahead=presentFrame&&!accelerating&&!cannotRunAhead?runahead():0;
+                if(ahead>0&&runner==null){if(gpu.prepareHold())runner=new RunAhead();else{cannotRunAhead=true;ahead=0;timeline.incident(System.nanoTime(),"runahead off: the renderer could not keep a copy of video memory");}}
+                if(ahead>0){runner.begin(cpu,bus,gpu,pads);for(int i=0;i<ahead&&!stop;i++){long shown=gpu.vblanks;while(gpu.vblanks==shown&&!stop)cpu.runToFrame(100000);cheats.apply(bus);}bus.flushClocks();}
+                if(presentFrame)gpu.requestSurfaceFrame(target,outputSettings().smooth(),completedFrame,submitted);
+                else gpu.completeFrameWithoutPresentation(completedFrame,submitted,accelerating?"fast_forward_skip":wanted?"display_backpressure":"frame_skip");
+                if(ahead>0)runner.end(cpu,bus,gpu,pads);
             }
             journal.leaveFrame();
             long now=System.nanoTime();if(now-measured>=500000000L){boolean sampled=performance.enabled()||journal.enabled();if(sampled)sampleHostUsage(now);
@@ -692,7 +786,10 @@ public final class ArmSxBackend {
             int w=frame.width(),h=frame.height();
             if(canvasBitmap==null||canvasBitmap.getWidth()!=w||canvasBitmap.getHeight()!=h){if(canvasBitmap!=null)canvasBitmap.recycle();canvasBitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);}
             canvasBitmap.setPixels(frame.pixels(),0,w,0,0,w,h);
-            try{Canvas canvas=lockCanvas(target);try{canvas.drawColor(Color.BLACK);float width=outputStretch?canvas.getWidth():Math.min(canvas.getWidth(),canvas.getHeight()*outputAspect),height=outputStretch?canvas.getHeight():width/outputAspect;if(outputInteger&&!outputStretch){int k=(int)Math.min(width/w,height/h);if(k>=1){width=w*k;height=h*k;}}float x=(canvas.getWidth()-width)/2,y=(canvas.getHeight()-height)/2;canvasRect.set(x,y,x+width,y+height);canvas.drawBitmap(canvasBitmap,null,canvasRect,canvasPaint);}finally{target.unlockCanvasAndPost(canvas);}}catch(IllegalArgumentException|IllegalStateException ignored){}
+            try{Canvas canvas=lockCanvas(target);try{canvas.drawColor(Color.BLACK);OutputOptions view=outputSettings();canvasPaint.setFilterBitmap(view.smooth());
+                int turns=view.turns(),fullWidth=(turns&1)==0?canvas.getWidth():canvas.getHeight(),fullHeight=(turns&1)==0?canvas.getHeight():canvas.getWidth();
+                if(turns!=0){canvas.translate(canvas.getWidth()/2f,canvas.getHeight()/2f);canvas.rotate(turns*90);canvas.translate(-fullWidth/2f,-fullHeight/2f);}
+                float width=outputStretch?fullWidth:Math.min(fullWidth,fullHeight*outputAspect),height=outputStretch?fullHeight:width/outputAspect;if(outputInteger&&!outputStretch){int k=(int)Math.min(width/w,height/h);if(k>=1){width=w*k;height=h*k;}}float x=(fullWidth-width)/2,y=(fullHeight-height)/2;canvasRect.set(x,y,x+width,y+height);canvas.drawBitmap(canvasBitmap,null,canvasRect,canvasPaint);}finally{target.unlockCanvasAndPost(canvas);}}catch(IllegalArgumentException|IllegalStateException ignored){}
         }
     }
     /** A device whose hardware canvas fails once keeps the CPU canvas for the rest of the process. */
@@ -798,17 +895,45 @@ public final class ArmSxBackend {
     public static int buttonBit(int key){return switch(key){case 109->0;case 106->1;case 107->2;case 108->3;case 19->4;case 22->5;case 20->6;case 21->7;case 104->8;case 105->9;case 102->10;case 103->11;case 100->12;case 97->13;case 96->14;case 99->15;default->-1;};}
     public void analog(int player,int stick,int x,int y){if(player<0||player>=pads.length||stick<0||stick>1)return;PadState p=pads[player];synchronized(p){PadState.State s=p.get();p.update(s.pressed(),stick==1?x:s.rightX(),stick==1?y:s.rightY(),stick==0?x:s.leftX(),stick==0?y:s.leftY());}}
     /** Apply [input] settings before the pads are created: the DualShock otherwise always started in
-     * digital mode, so sticks only worked in games that switch the pad to analog themselves. Port 2 keeps
-     * its existing connection handling. */
+     * digital mode, so sticks only worked in games that switch the pad to analog themselves. */
     private void configurePads(){
         boolean analog=Boolean.parseBoolean(options.getOrDefault("input.analog_mode_default","false"));
         for(PadState pad:pads)pad.startAnalog=analog;
-        pads[0].controllerType=switch(options.getOrDefault("input.controller1_type","AnalogController")){case "DigitalController"->1;case "AnalogJoystick"->2;case "None"->3;default->0;};
+        int[] types=controllerTypes;
+        for(int i=0;i<2;i++)pads[i].controllerType=types!=null?types[i]:controllerType(options.getOrDefault("input.controller"+(i+1)+"_type","AnalogController"));
+    }
+    public static int controllerType(String name){return switch(name){case "DigitalController"->PadState.DIGITAL;case "AnalogJoystick"->PadState.JOYSTICK;case "None"->PadState.ABSENT;case "NeGcon"->PadState.NEGCON;case "NeGconRumble"->PadState.NEGCON_RUMBLE;case "NamcoGunCon"->PadState.GUNCON;case "PlayStationMouse"->PadState.MOUSE;default->PadState.DUALSHOCK;};}
+    private volatile int[] controllerTypes;
+    private volatile int multitaps=-1;
+    /** The first two players' controllers (PadState types); a running game sees them at its next poll. A game that is not running yet reads its own settings when it starts. */
+    public void controllerTypes(int first,int second){if(!active)return;controllerTypes=new int[]{first,second};pads[0].controllerType=first;pads[1].controllerType=second;}
+    /** Bit 0: multitap in port 1, bit 1: in port 2. */
+    public void multitaps(int ports){if(!active||multitaps==ports)return;multitaps=ports;commands.add(()->{if(bus!=null)connectPads();});wake();}
+    private void connectPads(){
+        int ports=multitaps;if(ports<0)ports=(Boolean.parseBoolean(options.getOrDefault("input.multitap","false"))?1:0)|(Boolean.parseBoolean(options.getOrDefault("input.multitap_port2","false"))?2:0);
+        bus.sio0.connect(pads,(ports&1)!=0,(ports&2)!=0);
+    }
+    /** Where each light gun points on the window, as fractions {player,x,y,...}; empty when no gun is plugged in. */
+    public float[] gunPoints(){
+        int w=surfaceWidth,h=surfaceHeight;if(!active||w<=0||h<=0)return new float[0];
+        float[] out=new float[0];int turns=outputSettings().turns();
+        for(int i=0;i<2;i++)if(pads[i].controllerType==PadState.GUNCON){
+            float[] aim=pads[i].aim(),at=gunPoint(aim[0],aim[1],w,h,outputStretch?0:outputAspect,turns);
+            out=Arrays.copyOf(out,out.length+3);out[out.length-3]=i;out[out.length-2]=at[0];out[out.length-1]=at[1];
+        }
+        return out;
+    }
+    /** aspect 0 fills the window. Integer scaling leaves a slightly smaller picture than this assumes. */
+    static float[] gunPoint(float x,float y,int width,int height,float aspect,int turns){
+        float fullWidth=(turns&1)==0?width:height,fullHeight=(turns&1)==0?height:width;
+        float w=aspect<=0?fullWidth:Math.min(fullWidth,fullHeight*aspect),h=aspect<=0?fullHeight:w/aspect;
+        float px=.5f+(x-.5f)*w/fullWidth,py=.5f+(y-.5f)*h/fullHeight;
+        return switch(turns&3){case 1->new float[]{1-py,px};case 2->new float[]{1-px,1-py};case 3->new float[]{py,1-px};default->new float[]{px,py};};
     }
     public void resetButtons(){for(PadState pad:pads)synchronized(pad){pad.clear();}}
     private void clearSessionOverrides(){
-        aspectOverride=volumeOverride=presentationModeOverride=cropOverride=-1;presentationMultipleOverride=2;
-        customAspectOverride=0;fastSpeedOverride=-1;frameLimitOverride=null;speedPercentOverride=fpsLimitOverride=-1;stretchOverride=integerOverride=mutedOverride=wideOverride=null;textureOptions=null;
+        aspectOverride=presentationModeOverride=cropOverride=-1;presentationMultipleOverride=2;downsampleOverride=Integer.MIN_VALUE;pgxpOverride=null;textureFilterOverride=-1;
+        customAspectOverride=0;fastSpeedOverride=-1;frameLimitOverride=null;speedPercentOverride=fpsLimitOverride=-1;frameSkipOverride=null;runaheadOverride=-1;rewindOptions=null;rewindHeld=false;stretchOverride=integerOverride=wideOverride=null;audioOptions=null;outputOptions=null;textureOptions=null;controllerTypes=null;multitaps=-1;
     }
     /** Explicit raw-card import. Never shares live card files with SwanStation. */
     public synchronized boolean importCard(int slot,File source){

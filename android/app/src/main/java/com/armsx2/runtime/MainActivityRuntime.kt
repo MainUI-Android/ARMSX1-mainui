@@ -671,15 +671,13 @@ open class MainActivityRuntime : ComponentActivity() {
                         }
                         if (token == 0L) false else try {
                             // Every launch path reaches this gate, including the normal PS1
-                            // library/SAF path, restart and Swap Game. Apply the resolved host
-                            // scheduling policy before the native emulation thread begins.
+                            // library/SAF path, restart and Swap Game.
                             val scheduling = com.armsx2.config.ConfigStore.resolveForGame(
                                 if (kind == "BIOS") null else currentGame.value?.settingsKey,
                             )
                             // The PS1 launch path bypasses Settings.applyTo(). Restore the
                             // global + explicit per-game shader choice on every session.
                             com.armsx2.core.Ps1Shaders.push(scheduling)
-                            NativeApp.setAffinityMode(scheduling.affinityMode)
                             NativeApp.configureSwanSession(
                                 if (kind == "BIOS") "BIOS" else currentGame.value?.settingsKey.orEmpty(),
                                 path,
@@ -1165,6 +1163,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 // Same reasoning for multitap / rewind / runahead: they are live in the core
                 // and a settings apply must not silently drop them either.
                 com.armsx2.core.Ps1Emulation.push(it)
+                com.armsx2.core.Ps1Audio.push(it)
                 // And for texture dumping / replacement: the per-game folder depends on the
                 // disc serial, which only becomes known once a game is running, so this push
                 // is what points the core at the right pack rather than the boot-time default.
@@ -3223,6 +3222,8 @@ open class MainActivityRuntime : ComponentActivity() {
         ControllerMappings.installRuntimeCacheInvalidation()
         com.armsx2.i18n.I18n.init(applicationContext)
         com.armsx2.StartupTrace.mark("i18n")
+        // Read first: applied before it was loaded, a start always asked for Device, then turned again.
+        com.armsx2.ui.theme.LauncherOrientationPreferences.load()
         applyEmulationOrientation()
         com.armsx2.CoverArtStyle.load()
         com.armsx2.GridLabels.load()
@@ -3248,7 +3249,6 @@ open class MainActivityRuntime : ComponentActivity() {
         com.armsx2.ui.ScreenPinning.load()
         com.armsx2.ui.theme.ToolbarPositionPreferences.load()
         com.armsx2.ui.theme.LibraryChromePreferences.load()
-        com.armsx2.ui.theme.LauncherOrientationPreferences.load()
         com.armsx2.ui.theme.LibraryBackgroundColorPreferences.load()
         com.armsx2.LibraryMusic.load()
         com.armsx2.PauseMusic.load()
@@ -3799,6 +3799,7 @@ open class MainActivityRuntime : ComponentActivity() {
                                     },
                                 )
                             })
+                        com.armsx2.ui.touch.GunCrosshair()
                         }
                     }
 
@@ -4385,11 +4386,11 @@ open class MainActivityRuntime : ComponentActivity() {
                     ) com.armsx2.ui.home.HomeInputController.openSelectedMenu()
                     return true
                 }
-                // The shoulders walk the A-Z bar: L1 to the next letter, R1 back.
+                // The shoulders walk the A-Z bar: R1 to the next letter, L1 back.
                 if (kc == KeyEvent.KEYCODE_BUTTON_L1 || kc == KeyEvent.KEYCODE_BUTTON_R1) {
                     if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
                         com.armsx2.ui.home.HomeInputController
-                            .jumpLetter(forward = kc == KeyEvent.KEYCODE_BUTTON_L1)
+                            .jumpLetter(forward = kc == KeyEvent.KEYCODE_BUTTON_R1)
                     return true
                 }
                 val handled = when (kc) {
@@ -4629,7 +4630,7 @@ open class MainActivityRuntime : ComponentActivity() {
                     if (down && !vmStopInProgress && event.repeatCount == 0) {
                         if (!com.armsx2.config.Ps1SettingsStore.active(applicationContext).rewind) {
                             com.armsx2.ui.WelcomeBanner.show(
-                                "Rewind is off. Turn it on in Settings › Emulation"
+                                "Rewind is off. Turn it on in Settings › App › Rewind"
                             )
                             return true
                         }

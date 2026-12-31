@@ -67,6 +67,8 @@ public final class Gpu implements AutoCloseable {
         if((status&0x300000)!=0x300000||vs>=0x23||ve<=0x23)return 0;
         return 0x23-vs;
     }
+    /** The shown picture on the TV: {left,right} in video clocks and {top,bottom} in scanlines. */
+    public int[] beamWindow(){int[] s=displayState(false);return new int[]{s[3],s[4],s[5],s[6]};}
     private int[] displayState(boolean filter){
         int[] state={gpuStatus,displayX,displayY,horizontalStart,horizontalEnd,verticalStart,verticalEnd,filter?1:0};
         int lead=palMovieLead(state[0],state[5],state[6]);
@@ -261,7 +263,7 @@ public final class Gpu implements AutoCloseable {
         replayRecorder.add(kind,words);
     }
     private void replayBoundary(int[] state){
-        if(journal==null||!journal.enabled()){replayRecorder=null;return;}
+        if(held||journal==null||!journal.enabled()){replayRecorder=null;return;}
         replayFrame++;replayDisplay=state.clone();long now=System.nanoTime();
         if(replayRecorder==null)try(EngineLog.Span span=journal.begin("gpu.replay.checkpoint",EngineLog.INFO)){readHardware();replayRecorder=new GpuReplayRecorder(vram,replayFrame,now);}
         else{
@@ -422,16 +424,22 @@ public final class Gpu implements AutoCloseable {
         if(performanceEnabled){if(op<0x40)performanceTriangles+=(op&8)!=0?2:1;else if(op<0x60)performanceLines++;else performanceRectangles++;}
         if(op<0x40 && (op&4)!=0){int page=p[(op&16)!=0?5:4]>>>16;environment[1]=(environment[1]&~0x9ff)|(page&0x9ff);gpuStatus=(gpuStatus&~0x81ff)|(page&511)|((page&0x800)<<4);}
         if(drawBatchWords+length+8>drawBatch.length)flushDrawBatch();
+        if(Pgxp.active()){if(drawSources==null)drawSources=new int[drawBatch.length];System.arraycopy(packetSources,0,drawSources,drawBatchWords+1,length);}
         drawBatch[drawBatchWords++]=length;System.arraycopy(p,0,drawBatch,drawBatchWords,length);drawBatchWords+=length;
         System.arraycopy(environment,0,drawBatch,drawBatchWords,7);drawBatchWords+=7;drawBatchCount++;
         if(drawBatchCount>=64)flushDrawBatch();
     }
+    /** PGXP: the RAM address each packet and batch word came from, -1 when the CPU wrote it. */
+    private final int[] packetSources=new int[16];
+    private int[] drawSources;
+    private int wordSource=-1;
+    void write(int word,int address){wordSource=address;try{write(word);}finally{wordSource=-1;}}
     private void flushDrawBatch(){
         if(drawBatchCount==0)return;
         submittedDrawBatches++;batchedPrimitives+=drawBatchCount;
         int[] commands=Arrays.copyOf(drawBatch,drawBatchWords);int count=drawBatchCount;drawBatchWords=drawBatchCount=0;
-        int[] depths=StereoDepth.match(commands,count);
-        submitDirect(()->{StereoDepth.batch(commands,depths,count);recordReplay(GpuReplay.BATCH,commands);long before=System.nanoTime();try(EngineLog.Span span=journal==null?null:journal.begin(hardwareDrawing?"gpu.raster.gles":"gpu.raster.software",EngineLog.TRACE)){if(hardware!=null && hardwareDrawing){hardware.drawBatch(commands);hardwareDirty=true;raster.primitives+=count;}else{raster.drawBatch(commands,count);softwareVramRevision++;}}long spent=System.nanoTime()-before;drawNanos+=spent;if(diagnosticsEnabled)diagnosticDraw+=spent;});
+        int[] depths=StereoDepth.match(commands,count),corners=internalScale>1&&drawSources!=null?Pgxp.match(commands,drawSources,count):null;
+        submitDirect(()->{StereoDepth.batch(commands,depths,count);recordReplay(GpuReplay.BATCH,commands);long before=System.nanoTime();try(EngineLog.Span span=journal==null?null:journal.begin(hardwareDrawing?"gpu.raster.gles":"gpu.raster.software",EngineLog.TRACE)){if(hardware!=null && hardwareDrawing){hardware.drawBatch(commands,corners);hardwareDirty=true;raster.primitives+=count;}else{raster.drawBatch(commands,count);softwareVramRevision++;}}long spent=System.nanoTime()-before;drawNanos+=spent;if(diagnosticsEnabled)diagnosticDraw+=spent;});
     }
     /** Commands the console itself ignores are no-ops here too; each one is logged once so a game
      * that relies on one still shows up in a report. Index: GP0 op, or 256+GP1 op. */
@@ -473,7 +481,7 @@ public final class Gpu implements AutoCloseable {
             // on boot). Throwing here ended the session over a word the hardware ignores.
             if(expected==0){ignoredCommand("gpu.gp0.ignored",op,word);return;}
         }
-        packet[count++] = word;
+        packetSources[count]=wordSource;packet[count++] = word;
         if(count==expected){
             int command=packet[0],xy=packet[1],wh=packet[2],extra=packet[3],op=command>>>24;count=0;
             if(op>=0x20 && op<0x80){
@@ -606,7 +614,7 @@ public final class Gpu implements AutoCloseable {
     private void requestSurfaceFrame(android.view.Surface surface,boolean filter,java.util.function.Consumer<Frame> receiver,EngineLog.Frame timing,boolean extras){
         flushUpload();int[] state=displayState(filter);float[] window=displayWindow(gpuStatus,horizontalStart,horizontalEnd,verticalStart,verticalEnd);long queued=System.nanoTime();
         FrameGeneration.Plan plan=frameGenerationPlan(state,extras);
-        StereoDepth.field();
+        StereoDepth.field();Pgxp.field();
         presentsWaiting.incrementAndGet();
         submit(()->{
             presentsWaiting.decrementAndGet();
@@ -708,6 +716,28 @@ public final class Gpu implements AutoCloseable {
     }
     public void sync(){sync(false);}
     void prepareSnapshot(){sync(true);}
+    // Runahead: VRAM at hold(), put back by release(). Both are queued like drawing, so neither waits for the GPU.
+    private int[] heldVram;
+    private boolean held;
+    private long heldReads;
+    /** Takes the renderer's memory for hold() now; false if it has none to give, and runahead must stay off. */
+    public boolean prepareHold(){
+        boolean[] ready={true};flushUpload();
+        submit(()->{try{if(hardware!=null&&hardwareDrawing)hardware.hold(false);else if(heldVram==null)heldVram=new int[vram.length];}catch(RuntimeException|OutOfMemoryError e){ready[0]=false;if(journal!=null)journal.error("gpu.runahead",e);}});
+        sync();return ready[0];
+    }
+    void hold(){
+        flushUpload();heldReads=readbackSyncs;
+        submit(()->{held=true;replayRecorder=null;if(hardware!=null&&hardwareDrawing)hardware.hold(false);else{if(heldVram==null)heldVram=new int[vram.length];System.arraycopy(vram,0,heldVram,0,vram.length);}});
+    }
+    void release(){
+        flushUpload();readSynchronized=false;
+        // vram[] mirrors the GPU as of its last download; one made while running ahead is of the wrong field.
+        if(readbackSyncs!=heldReads)vramDirty.all();
+        submit(()->{held=false;if(hardware!=null&&hardwareDrawing){hardware.hold(true);hardwareDirty=true;}else{System.arraycopy(heldVram,0,vram,0,vram.length);softwareVramRevision++;}});
+    }
+    /** VRAM is left out of runahead's snapshot: the renderer keeps it. */
+    Object heldElsewhere(){return vram;}
     void restoreSnapshot(){readSynchronized=false;vramDirty.all();submitDirect(()->{replayRecorder=null;softwareVramRevision++;if(hardware!=null && hardwareDrawing){hardware.setVram(vram);hardwareDirty=false;}});sync();}
     private void sync(boolean readback) {
         try(EngineLog.Span span=journal==null?null:journal.watch(readback?"gpu.sync.readback":"gpu.sync.commands",EngineLog.DEBUG,8_000_000L)){

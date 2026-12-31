@@ -122,6 +122,7 @@ internal object SettingsControllerNav {
         val onRight: (() -> Unit)?,
         val layer: String? = null,
         val menuMoveTarget: com.armsx2.ui.emulation.MenuMoveTarget? = null,
+        val onStep: ((Int) -> Boolean)? = null,
     )
 
     // Exclusive input layer. When non-null (e.g. the nav drawer is open), only
@@ -227,10 +228,11 @@ internal object SettingsControllerNav {
         onRight: (() -> Unit)? = null,
         layer: String? = null,
         menuMoveTarget: com.armsx2.ui.emulation.MenuMoveTarget? = null,
+        onStep: ((Int) -> Boolean)? = null,
     ) {
         // Upsert — replacing an existing key keeps its insertion order (stable
         // visual order) while refreshing the closures to the current value.
-        registry[id] = Item(id, onConfirm, onLeft, onRight, layer, menuMoveTarget)
+        registry[id] = Item(id, onConfirm, onLeft, onRight, layer, menuMoveTarget, onStep)
         if (selectedId.value == id)
             selectedIndex.intValue = orderedIds().indexOf(id)
         lateFocus?.let { late ->
@@ -341,7 +343,12 @@ internal object SettingsControllerNav {
      *  between rows — the 1D [move] made the 2-button card rows feel stuck on Slot 1
      *  (any direction just stepped the flat list). Falls back to [move] when nothing
      *  is selected yet. positions[id] = (y, x). */
-    fun moveSpatial(dx: Int, dy: Int, exclude: ((String) -> Boolean)? = null): Boolean {
+    fun moveSpatial(
+        dx: Int, dy: Int,
+        exclude: ((String) -> Boolean)? = null,
+        /** False where the end of a row leads somewhere else (a tab list beside the page), not to the next row. */
+        wrap: Boolean = true,
+    ): Boolean {
         if (dx == 0 && dy == 0) return false
         // [exclude] keeps a region out of reach, e.g. the settings tab list while moving through a
         // tab's rows beside it (its items sit at every height, so a row step could land on one).
@@ -349,9 +356,7 @@ internal object SettingsControllerNav {
         val curId = selectedId.value
         val cur = curId?.let { positions[it] }
         if (cur == null) {
-            val moved = move(if (dx < 0 || dy < 0) -1 else 1)
-            android.util.Log.d("ARMSX2_MCNAV", "moveSpatial dx=$dx dy=$dy cur=$curId NO_POS -> fallback move=$moved")
-            return moved
+            return move(if (dx < 0 || dy < 0) -1 else 1)
         }
         val cy = cur.first
         val cx = cur.second
@@ -410,11 +415,9 @@ internal object SettingsControllerNav {
                 val score = abs(ddx) + abs(ddy) * 4f
                 if (score < bestScore) { bestScore = score; bestId = id }
             }
-            bestId ?: wrapRow(dx, cy, ::skip)
+            bestId ?: if (wrap) wrapRow(dx, cy, ::skip) else null
         }
 
-        android.util.Log.d("ARMSX2_MCNAV",
-            "moveSpatial dx=$dx dy=$dy cur=$curId curY=$cy curX=$cx n=${positions.size} -> $target")
         if (target == null) return false
         selectedId.value = target
         selectedIndex.intValue = orderedIds().indexOf(target)
@@ -474,12 +477,16 @@ internal object SettingsControllerNav {
     fun firstId(predicate: (String) -> Boolean): String? = orderedIds().firstOrNull(predicate)
 
     /**
-     * Left/Right never change a value: the arrows only move between controls, and A (or a tap) is
-     * the one way to change a setting. Kept, always answering "not handled", so every caller's
-     * "adjust, else move" falls through to moving.
+     * Left/Right never change a value: A (or a tap) is the one way to change a setting. In a row of
+     * options they move along the options first; everywhere else, and off the end of the options,
+     * this answers "not handled" and every caller's "adjust, else move" falls through to moving.
      */
-    @Suppress("UNUSED_PARAMETER")
-    fun adjust(delta: Int): Boolean = false
+    fun adjust(delta: Int): Boolean {
+        if (delta == 0 || !hasSelection()) return false
+        val moved = selectedId.value?.let { registry[it] }?.onStep?.invoke(delta) == true
+        if (moved) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.NAV)
+        return moved
+    }
 
     /** The old Left/Right value change, unused while [adjust] leaves the arrows to navigation. */
     @Suppress("unused")
@@ -561,6 +568,7 @@ internal fun Modifier.controllerFocusable(
     onRight: (() -> Unit)? = null,
     layer: String? = null,
     showOutline: Boolean = true,
+    onStep: ((Int) -> Boolean)? = null,
 ): Modifier = composed {
     val menuMoveTarget = com.armsx2.ui.emulation.LocalMenuMoveTarget.current
     var focused by remember { mutableStateOf(false) }
@@ -578,6 +586,7 @@ internal fun Modifier.controllerFocusable(
                 onRight = onRight,
                 layer = layer,
                 menuMoveTarget = menuMoveTarget,
+                onStep = onStep,
             )
         }
         DisposableEffect(controllerId) {
@@ -1175,16 +1184,18 @@ fun SegmentedRow(
     SettingsHelp.Register("segmented:$label", label, description)
     val optionScroll = rememberLazyListState()
     var optionViewportWidth by remember { mutableIntStateOf(0) }
-    LaunchedEffect(label, selectedIndex, options, optionViewportWidth, revealRequest) {
-        if (optionViewportWidth <= 0 || selectedIndex !in options.indices) return@LaunchedEffect
+    val cursor = rememberOptionCursor("segmented:$label", selectedIndex)
+    val shownIndex = cursor.shown(selectedIndex, options.size)
+    LaunchedEffect(label, shownIndex, options, optionViewportWidth, revealRequest) {
+        if (optionViewportWidth <= 0 || shownIndex !in options.indices) return@LaunchedEffect
         // Wait for new labels/viewport widths to be measured. Only scroll horizontally:
         // bringing a chip into view through all ancestors can jump the whole settings page.
         withFrameNanos { }
         val layout = optionScroll.layoutInfo
-        val item = layout.visibleItemsInfo.firstOrNull { it.index == selectedIndex }
+        val item = layout.visibleItemsInfo.firstOrNull { it.index == shownIndex }
         if (item == null || item.offset < layout.viewportStartOffset ||
             item.offset + item.size > layout.viewportEndOffset) {
-            optionScroll.animateScrollToItem(selectedIndex)
+            optionScroll.animateScrollToItem(shownIndex)
         }
     }
     Box(
@@ -1197,9 +1208,9 @@ fun SegmentedRow(
             .controllerFocusable(
                 controllerId = "segmented:$label",
                 onConfirm = {
-                    if (options.isNotEmpty())
-                        emit((selectedIndex + 1).floorMod(options.size))
+                    if (options.isNotEmpty()) emit(cursor.choice(selectedIndex, options.size))
                 },
+                onStep = { cursor.step(it, selectedIndex, options.size) },
                 onLeft = {
                     if (options.isNotEmpty())
                         emit((selectedIndex - 1).coerceAtLeast(0))
@@ -1253,6 +1264,7 @@ fun SegmentedRow(
                                 if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
                                 RoundedCornerShape(12.dp),
                             )
+                            .selectionOutline(idx == shownIndex && !on, RoundedCornerShape(12.dp), 2.5.dp)
                             .padFocusRing().clickable { emit(idx) }
                             .padding(horizontal = 13.dp, vertical = 8.dp),
                     ) {
@@ -1282,6 +1294,7 @@ fun SegmentedGridRow(
     onChange: (Int) -> Unit,
 ) {
     SettingsHelp.Register("segmented-grid:$label", label, description)
+    val cursor = rememberOptionCursor("segmented-grid:$label", selectedIndex)
     Box(
         Modifier
             .fillMaxWidth()
@@ -1292,9 +1305,9 @@ fun SegmentedGridRow(
             .controllerFocusable(
                 controllerId = "segmented-grid:$label",
                 onConfirm = {
-                    if (options.isNotEmpty())
-                        onChange((selectedIndex + 1).floorMod(options.size))
+                    if (options.isNotEmpty()) onChange(cursor.choice(selectedIndex, options.size))
                 },
+                onStep = { cursor.step(it, selectedIndex, options.size) },
                 onLeft = {
                     if (options.isNotEmpty())
                         onChange((selectedIndex - 1).coerceAtLeast(0))
@@ -1332,6 +1345,7 @@ fun SegmentedGridRow(
                                         if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
                                         RoundedCornerShape(12.dp),
                                     )
+                                    .selectionOutline(idx == cursor.shown(selectedIndex, options.size) && !on, RoundedCornerShape(12.dp), 2.5.dp)
                                     .padFocusRing().clickable { onChange(idx) }
                                     .padding(horizontal = 7.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center,
@@ -1355,6 +1369,15 @@ fun SegmentedGridRow(
             }
         }
     }
+}
+
+/** Back on the chosen option whenever the pad leaves the row or the choice changes. */
+@Composable
+private fun rememberOptionCursor(controllerId: String, selectedIndex: Int): OptionCursor {
+    val cursor = remember(controllerId) { OptionCursor() }
+    val focused = SettingsControllerNav.isSelected(controllerId)
+    LaunchedEffect(focused, selectedIndex) { cursor.reset() }
+    return cursor
 }
 
 private fun Int.floorMod(modulus: Int): Int =

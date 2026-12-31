@@ -1,4 +1,5 @@
 #include "display_layout.h"
+#include "output_options.h"
 #include "native_timing.h"
 // Original OpenGL ES compute backend for PSX Lab's integer raster rules.
 #include "raster_core.h"
@@ -11,6 +12,7 @@
 #include "frame_generation_log.h"
 #include <android/native_window_jni.h>
 #include <array>
+#include <tuple>
 #include <string>
 #include <stdexcept>
 #include <mutex>
@@ -19,6 +21,7 @@
 #include "shared_output.h"
 #include "gpu_stage_timer.h"
 #include "gpu_primitives.h"
+#include "downsample.h"
 #include "gpu_command_upload.h"
 #include <deque>
 extern bool psxVulkanSharedSupported(jlong);
@@ -70,9 +73,11 @@ private:
     std::array<int,1024*512> cpu{};i64 fallbackPixels=0;
     std::atomic<i64> draws{0},feedbackDraws{0},readbacks{0},passes{0},presented{0},nativeCopies{0},sharedFrames{0},asyncFrames{0},feedbackBatches{0},feedbackResolvedTiles{0},snapshotBytes{0};
     bool serialDispatch=false,windowSwapConfigured=false;
-    double outputAspect=4.0/3.0;bool outputStretch=false,outputInteger=false,outputVsync=false;PsxDisplayWindow outputWindow;
+    double outputAspect=4.0/3.0;bool outputStretch=false,outputInteger=false,outputVsync=false;PsxDisplayWindow outputWindow;PsxOutputOptions outputOptions;
+    GLuint turnTexture=0,turnFramebuffer=0,turnProgram=0;int turnWidth=0,turnHeight=0;
     std::atomic<i64> uploadBytes{0},scanouts{0},reusedFrames{0},nativeMovies{0};
     bool softwareUploadKnown=false;jlong softwareRevision=0;std::array<int,8> softwareState{};
+    Downsample downsample;
     const int scale;GLuint hdTexture=0,hdDrawProgram=0,hdTransferProgram=0,hdScanoutProgram=0,hdRasterProgram=0,hdFramebuffer=0,hdCommandBuffer=0,hdPresentProgram=0,resolveFramebuffer=0,hdNativeResolveProgram=0;
     int frameWidth=0,frameHeight=0;std::vector<uint32_t> resolved;ANativeWindow* softwareWindow=nullptr;SharedOutput sharedOutput,sharedOutputNext;SharedOutput* activeShared=&sharedOutput;bool sharedFlip=false;int sharedReadyFd=-1;
     std::vector<Primitive> hdPending;std::vector<Rect> hdReads,hdWrites;Rect nativeDirty{1023,511,0,0};std::array<uint64_t,32> nativeDirtyTiles{};bool fastHd=false,texturePacks=false;
@@ -88,7 +93,9 @@ private:
     static uint64_t tileMask(const Rect& bounds){int first=bounds.x0>>4,last=bounds.x1>>4;return (~uint64_t(0)<<first)&(~uint64_t(0)>>(63-last));}
     void markNativeDirty(const Rect& bounds){if(!bounds.valid())return;include(nativeDirty,bounds);uint64_t mask=tileMask(bounds);for(int row=bounds.y0>>4;row<=bounds.y1>>4;row++)nativeDirtyTiles[row]|=mask;}
     static void addTiles(std::array<uint64_t,32>& tiles,const Rect& bounds){if(!bounds.valid())return;uint64_t mask=tileMask(bounds);for(int row=bounds.y0>>4;row<=bounds.y1>>4;row++)tiles[row]|=mask;}
-    void markHdRead(const Rect& bounds){addTiles(hdReadDirtyTiles,bounds);}
+    // Runahead (hold): VRAM kept aside. Only HD tiles drawn since the two last matched are copied either way.
+    GLuint heldRam=0,heldHd=0,holdProgram=0;std::array<uint64_t,32> heldChanged{},heldNativeTiles{};Rect heldNativeDirty{1023,511,0,0};
+    void markHdRead(const Rect& bounds){addTiles(hdReadDirtyTiles,bounds);addTiles(heldChanged,bounds);}
     void markHdReadRegion(int x,int y,int w,int h){if(w<1||h<1)return;RectList area;split(area,x&1023,y&511,std::min(w,1024),std::min(h,512));for(const Rect& r:area)markHdRead(r);}
     bool hdReadStale(const Rect& bounds)const{if(!bounds.valid())return false;uint64_t mask=tileMask(bounds);for(int row=bounds.y0>>4;row<=bounds.y1>>4;row++)if(hdReadDirtyTiles[row]&mask)return true;return false;}
     // Only called with no HD batch pending, so the copy sees every queued write.
@@ -193,7 +200,7 @@ private:
     void transferHd(int op,int x,int y,int w,int h,int a,int b,int c,int d){if(!hdTexture)return;flushHd(BREAK_TRANSFER);glUseProgram(hdTransferProgram);bindBuffers();glUniform4i(hdTransferProgramUniforms.shape,x,y,w,h);glUniform4i(hdTransferProgramUniforms.data,a,b,c,d);glUniform1i(hdTransferProgramUniforms.operation,op);glDispatchCompute(op==3?(std::max(w,h)*scale+7)/8:(w*scale+7)/8,op==3?1:(h*scale+7)/8,1);barrier();markHdReadRegion(x,y,w,op==1?(c+d+w-1)/w:h);}
     bool enhanced()const{return scale>1||texturePacks;}
     void ensureHd(){if(hdTexture)return;try{
-GLint maxTexture=0;GLint64 maxStorage=0;glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maxTexture);glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE,&maxStorage);if(maxTexture<1024*scale||maxStorage<GLint64(sizeof(Primitive)*HD_BATCH))throw std::runtime_error("GPU does not support the selected HD resolution");std::string drawSource=scaledShader(HD_DRAW_SHADER,scale),transferSource=scaledShader(HD_TRANSFER_SHADER,scale),scanoutSource=scaledShader(HD_SCANOUT_SHADER,scale);hdDrawProgram=program(drawSource.c_str());hdDrawProgramUniforms.replacementTextures=glGetUniformLocation(hdDrawProgram,"replacementTextures");hdDrawProgramUniforms.bounds=glGetUniformLocation(hdDrawProgram,"bounds");hdDrawProgramUniforms.count=glGetUniformLocation(hdDrawProgram,"count");hdDrawProgramUniforms.countPixels=glGetUniformLocation(hdDrawProgram,"countPixels");hdDrawProgramUniforms.serialMode=glGetUniformLocation(hdDrawProgram,"serialMode");hdTransferProgram=program(transferSource.c_str());hdTransferProgramUniforms.data=glGetUniformLocation(hdTransferProgram,"data");hdTransferProgramUniforms.operation=glGetUniformLocation(hdTransferProgram,"operation");hdTransferProgramUniforms.shape=glGetUniformLocation(hdTransferProgram,"shape");hdScanoutProgram=program(scanoutSource.c_str());hdScanoutProgramUniforms.display=glGetUniformLocation(hdScanoutProgram,"display");hdScanoutProgramUniforms.status=glGetUniformLocation(hdScanoutProgram,"status");std::string nativeSource=scaledShader(HD_NATIVE_RESOLVE_SHADER,scale);hdNativeResolveProgram=program(nativeSource.c_str());hdNativeResolveProgramUniforms.bounds=glGetUniformLocation(hdNativeResolveProgram,"bounds");hdNativeResolveProgramUniforms.dirtyRows=glGetUniformLocation(hdNativeResolveProgram,"dirtyRows[0]");std::string presentVertex=HD_PRESENT_VERTEX,presentFragment=scaledShader(HD_PRESENT_FRAGMENT,scale);hdPresentProgram=program(nullptr,presentVertex.c_str(),presentFragment.c_str());hdPresentProgramUniforms.display=glGetUniformLocation(hdPresentProgram,"display");hdPresentProgramUniforms.enhanced=glGetUniformLocation(hdPresentProgram,"enhanced");hdPresentProgramUniforms.flip=glGetUniformLocation(hdPresentProgram,"flip");hdPresentProgramUniforms.smoothImage=glGetUniformLocation(hdPresentProgram,"smoothImage");hdPresentProgramUniforms.status=glGetUniformLocation(hdPresentProgram,"status");
+GLint maxTexture=0;GLint64 maxStorage=0;glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maxTexture);glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE,&maxStorage);if(maxTexture<1024*scale||maxStorage<GLint64(sizeof(Primitive)*HD_BATCH))throw std::runtime_error("GPU does not support the selected HD resolution");std::string drawSource=scaledShader(HD_DRAW_SHADER,scale),transferSource=scaledShader(HD_TRANSFER_SHADER,scale),scanoutSource=scaledShader(HD_SCANOUT_SHADER,scale);hdDrawProgram=program(drawSource.c_str());hdDrawProgramUniforms.replacementTextures=glGetUniformLocation(hdDrawProgram,"replacementTextures");hdDrawProgramUniforms.bounds=glGetUniformLocation(hdDrawProgram,"bounds");hdDrawProgramUniforms.count=glGetUniformLocation(hdDrawProgram,"count");hdDrawProgramUniforms.countPixels=glGetUniformLocation(hdDrawProgram,"countPixels");hdDrawProgramUniforms.serialMode=glGetUniformLocation(hdDrawProgram,"serialMode");hdTransferProgram=program(transferSource.c_str());hdTransferProgramUniforms.data=glGetUniformLocation(hdTransferProgram,"data");hdTransferProgramUniforms.operation=glGetUniformLocation(hdTransferProgram,"operation");hdTransferProgramUniforms.shape=glGetUniformLocation(hdTransferProgram,"shape");hdScanoutProgram=program(scanoutSource.c_str());hdScanoutProgramUniforms.display=glGetUniformLocation(hdScanoutProgram,"display");hdScanoutProgramUniforms.status=glGetUniformLocation(hdScanoutProgram,"status");hdScanoutProgramUniforms.data=glGetUniformLocation(hdScanoutProgram,"data");std::string nativeSource=scaledShader(HD_NATIVE_RESOLVE_SHADER,scale);hdNativeResolveProgram=program(nativeSource.c_str());hdNativeResolveProgramUniforms.bounds=glGetUniformLocation(hdNativeResolveProgram,"bounds");hdNativeResolveProgramUniforms.dirtyRows=glGetUniformLocation(hdNativeResolveProgram,"dirtyRows[0]");std::string presentVertex=HD_PRESENT_VERTEX,presentFragment=scaledShader(HD_PRESENT_FRAGMENT,scale);hdPresentProgram=program(nullptr,presentVertex.c_str(),presentFragment.c_str());hdPresentProgramUniforms.display=glGetUniformLocation(hdPresentProgram,"display");hdPresentProgramUniforms.enhanced=glGetUniformLocation(hdPresentProgram,"enhanced");hdPresentProgramUniforms.flip=glGetUniformLocation(hdPresentProgram,"flip");hdPresentProgramUniforms.smoothImage=glGetUniformLocation(hdPresentProgram,"smoothImage");hdPresentProgramUniforms.status=glGetUniformLocation(hdPresentProgram,"status");
         glGenTextures(1,&hdTexture);glBindTexture(GL_TEXTURE_2D,hdTexture);glTexStorage2D(GL_TEXTURE_2D,1,GL_R32UI,1024*scale,512*scale);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         std::string extensions=reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));fastHd=scale>1&&extensions.find("GL_EXT_shader_framebuffer_fetch ")!=std::string::npos;
         if(fastHd)try{std::string vertex=scaledShader(HD_RASTER_VERTEX,scale),fragment=scaledShader(HD_RASTER_FRAGMENT,scale);hdRasterProgram=program(nullptr,vertex.c_str(),fragment.c_str());glGenFramebuffers(1,&hdFramebuffer);glBindFramebuffer(GL_FRAMEBUFFER,hdFramebuffer);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,hdTexture,0);if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("HD integer framebuffer unavailable");glBindFramebuffer(GL_FRAMEBUFFER,0);glGenBuffers(1,&hdCommandBuffer);glBindBuffer(GL_SHADER_STORAGE_BUFFER,hdCommandBuffer);glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof(Primitive)*HD_BATCH,nullptr,GL_DYNAMIC_DRAW);hdPending.reserve(HD_BATCH);hdReads.reserve(2048);
@@ -216,7 +223,7 @@ GLint maxTexture=0;GLint64 maxStorage=0;glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maxTe
         dropFastHd();
         GLuint programs[]={hdDrawProgram,hdTransferProgram,hdScanoutProgram,hdRasterProgram,hdPresentProgram,hdNativeResolveProgram};for(GLuint p:programs)if(p)glDeleteProgram(p);
         hdDrawProgram=hdTransferProgram=hdScanoutProgram=hdRasterProgram=hdPresentProgram=hdNativeResolveProgram=0;
-        if(hdTexture)glDeleteTextures(1,&hdTexture);hdTexture=0;
+        if(hdTexture)glDeleteTextures(1,&hdTexture);hdTexture=0;if(heldHd)glDeleteTextures(1,&heldHd);heldHd=0;if(heldRam)glDeleteBuffers(1,&heldRam);heldRam=0;if(holdProgram)glDeleteProgram(holdProgram);holdProgram=0;
         if(hdFramebuffer)glDeleteFramebuffers(1,&hdFramebuffer);hdFramebuffer=0;
         if(hdCommandBuffer)glDeleteBuffers(1,&hdCommandBuffer);hdCommandBuffer=0;
         fastHd=false;std::vector<Primitive>().swap(hdPending);std::vector<Rect>().swap(hdReads);std::vector<Rect>().swap(hdWrites);
@@ -263,7 +270,7 @@ public:
         glGenTextures(1,&frameTexture);glBindTexture(GL_TEXTURE_2D,frameTexture);frameWidth=1024*scale;frameHeight=512*scale;glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,frameWidth,frameHeight);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);glGenVertexArrays(1,&vao);bindBuffers();glCheck();
         }catch(...){destroy();throw;}}
     ~HardwareGpu(){destroy();}
-    void destroy(){if(display==EGL_NO_DISPLAY)return;if(context!=EGL_NO_CONTEXT){if(pbuffer!=EGL_NO_SURFACE)eglMakeCurrent(display,pbuffer,pbuffer,context);gpuTimer.release();frameGen.release();for(GLsync fence:inFlight)glDeleteSync(fence);inFlight.clear();detachWindow();sharedOutput.destroy(display);sharedOutputNext.destroy(display);GLuint buffers[]={ramBuffer,commandBuffer,counterBuffer,hdCommandBuffer,snapshotBuffer};glDeleteBuffers(5,buffers);GLuint programs[]={drawProgram,transferProgram,scanoutProgram,presentProgram,hdDrawProgram,hdTransferProgram,hdScanoutProgram,hdRasterProgram,hdPresentProgram,hdNativeResolveProgram,hdReadCopyProgram};for(GLuint p:programs)if(p)glDeleteProgram(p);if(hdReadTexture)glDeleteTextures(1,&hdReadTexture);if(frameTexture)glDeleteTextures(1,&frameTexture);if(hdTexture)glDeleteTextures(1,&hdTexture);if(hdFramebuffer)glDeleteFramebuffers(1,&hdFramebuffer);if(resolveFramebuffer)glDeleteFramebuffers(1,&resolveFramebuffer);if(softwareWindow){ANativeWindow_release(softwareWindow);softwareWindow=nullptr;}if(vao)glDeleteVertexArrays(1,&vao);eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);eglDestroyContext(display,context);context=EGL_NO_CONTEXT;}if(pbuffer!=EGL_NO_SURFACE)eglDestroySurface(display,pbuffer);display=EGL_NO_DISPLAY;releaseDisplay();}
+    void destroy(){if(display==EGL_NO_DISPLAY)return;if(context!=EGL_NO_CONTEXT){if(pbuffer!=EGL_NO_SURFACE)eglMakeCurrent(display,pbuffer,pbuffer,context);gpuTimer.release();frameGen.release();for(GLsync fence:inFlight)glDeleteSync(fence);inFlight.clear();detachWindow();sharedOutput.destroy(display);sharedOutputNext.destroy(display);GLuint buffers[]={ramBuffer,commandBuffer,counterBuffer,hdCommandBuffer,snapshotBuffer};glDeleteBuffers(5,buffers);GLuint programs[]={drawProgram,transferProgram,scanoutProgram,presentProgram,hdDrawProgram,hdTransferProgram,hdScanoutProgram,hdRasterProgram,hdPresentProgram,hdNativeResolveProgram,hdReadCopyProgram};for(GLuint p:programs)if(p)glDeleteProgram(p);if(turnProgram)glDeleteProgram(turnProgram);if(turnFramebuffer)glDeleteFramebuffers(1,&turnFramebuffer);if(turnTexture)glDeleteTextures(1,&turnTexture);if(hdReadTexture)glDeleteTextures(1,&hdReadTexture);if(frameTexture)glDeleteTextures(1,&frameTexture);if(hdTexture)glDeleteTextures(1,&hdTexture);if(hdFramebuffer)glDeleteFramebuffers(1,&hdFramebuffer);if(resolveFramebuffer)glDeleteFramebuffers(1,&resolveFramebuffer);if(softwareWindow){ANativeWindow_release(softwareWindow);softwareWindow=nullptr;}if(vao)glDeleteVertexArrays(1,&vao);eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);eglDestroyContext(display,context);context=EGL_NO_CONTEXT;}if(pbuffer!=EGL_NO_SURFACE)eglDestroySurface(display,pbuffer);display=EGL_NO_DISPLAY;releaseDisplay();}
     void flush(){
         current();if(!pendingCount)return;NativeTiming::Scope measured(timing,NativeTiming::GPU_DRAW);passes++;
         if(scale>1&&fastHd&&!serialDispatch){queueHd();if(deferredNative()){pendingCount=0;reads.clear();writes.clear();return;}}if(serialDispatch)feedbackBatches++;if(enhanced()&&serialDispatch)resolveNative(feedbackTiles());
@@ -282,7 +289,7 @@ public:
         if(enhanced()&&serialDispatch)refreshHdWrites();
         pendingCount=0;reads.clear();writes.clear();serialDispatch=false;
     }
-    void draw(const int* packet,const int* env){current();int op=uint32_t(packet[0])>>24;Primitive p[2];int n=1;if(op<0x40){int at=1,color=packet[0],clut=0;bool shade=op&16,tex=op&4;Vertex v[4];int vertices=(op&8)?4:3;for(int i=0;i<vertices;i++){if(i&&shade)color=packet[at++];int xy=packet[at++],uv=tex?packet[at++]:0;if(tex&&i==0)clut=uint32_t(uv)>>16;v[i]=Vertex(xy,color,uv,env[5]);}p[0]=triangle(v[0],v[1],v[2],op,clut,env);if(vertices==4){p[1]=triangle(v[1],v[2],v[3],op,clut,env);n=2;}}else if(op<0x60)p[0]=line(packet,op,env);else p[0]=rectangle(packet,op,env);
+    void draw(const int* packet,const int* env,const int* corners=nullptr){current();int op=uint32_t(packet[0])>>24;Primitive p[2];int n=1;if(op<0x40){int at=1,color=packet[0],clut=0;bool shade=op&16,tex=op&4;Vertex v[4];int vertices=(op&8)?4:3;for(int i=0;i<vertices;i++){if(i&&shade)color=packet[at++];int xy=packet[at++],uv=tex?packet[at++]:0;if(tex&&i==0)clut=uint32_t(uv)>>16;v[i]=Vertex(xy,color,uv,env[5]);}static constexpr int unknown[4]{};if(!corners)corners=unknown;p[0]=triangle(v[0],v[1],v[2],op,clut,env,corners,scale);if(vertices==4){p[1]=triangle(v[1],v[2],v[3],op,clut,env,corners+1,scale);n=2;}}else if(op<0x60)p[0]=line(packet,op,env);else p[0]=rectangle(packet,op,env);
         draws++;contentRevision++;for(int i=0;i<n;i++)dirtyDisplay(p[i].bounds());RectList ranges[2];bool overlap=false;for(int i=0;i<n;i++)if(p[i].bounds().valid()){ranges[i]=textureReads(p[i]);overlap|=this->feedback(p[i],ranges[i]);}if(overlap){
             // Consecutive feedback primitives share one snapshot and one dispatch. Each pixel still applies them
             // in order; a primitive reading pixels an earlier one in the group drew starts a new group. One
@@ -295,7 +302,7 @@ public:
             }
         }else{if(serialDispatch)flush();for(int i=0;i<n;i++)add(p[i],ranges[i]);}
     }
-    void batch(const int* words,int length){for(int at=0;at<length;){int n=words[at++];if(n<2||n>12||at+n+7>length)throw std::runtime_error("Invalid hardware raster batch");int op=uint32_t(words[at])>>24,expected=op>=0x20&&op<0x40?((op&16)?((op&8)?4:3)*(2+((op>>2)&1)):1+((op&8)?4:3)*(1+((op>>2)&1))):op>=0x40&&op<0x60?((op&16)?4:3):op>=0x60&&op<0x80?2+((op>>2)&1)+((op&24)==0?1:0):0;if(n!=expected)throw std::runtime_error("Invalid hardware packet length");draw(words+at,words+at+n);at+=n+7;}} // Keep pending primitives across JNI batches; hazards, capacity, transfers and scanout flush them.
+    void batch(const int* words,int length,const int* corners=nullptr,int cornerCount=0){int index=0;for(int at=0;at<length;){int n=words[at++];if(n<2||n>12||at+n+7>length)throw std::runtime_error("Invalid hardware raster batch");int op=uint32_t(words[at])>>24,expected=op>=0x20&&op<0x40?((op&16)?((op&8)?4:3)*(2+((op>>2)&1)):1+((op&8)?4:3)*(1+((op>>2)&1))):op>=0x40&&op<0x60?((op&16)?4:3):op>=0x60&&op<0x80?2+((op>>2)&1)+((op&24)==0?1:0):0;if(n!=expected)throw std::runtime_error("Invalid hardware packet length");draw(words+at,words+at+n,corners&&index+4<=cornerCount?corners+index:nullptr);index+=4;at+=n+7;}} // Keep pending primitives across JNI batches; hazards, capacity, transfers and scanout flush them.
     void readRam(int* out){current();download();std::copy(cpu.begin(),cpu.end(),out);}
     void setRam(const int* in){current();flush();std::copy_n(in,cpu.size(),cpu.begin());uploadCpu();}
     void readToJava(JNIEnv* env,jintArray out){current();download();env->SetIntArrayRegion(out,0,cpu.size(),cpu.data());}
@@ -322,13 +329,15 @@ public:
     // A failed setup is not a capture: false here makes Java read frameGenError and show it in the status.
     bool finishCapture(){bool taken=captureMode==0&&!captureFailed;captureMode=0;captureFailed=false;return taken;}
     bool presentFrameGen(JNIEnv* env,jobject surface,float t){
+        takeDownsample();
         if(frameGen.width()<1||!beginWindow(env,surface))return false;
         EGLint sw=0,sh=0;eglQuerySurface(display,windowSurface,EGL_WIDTH,&sw);eglQuerySurface(display,windowSurface,EGL_HEIGHT,&sh);
         bool generated=t<1.0f&&frameGen.canInterpolate();if(generated)frameGen.interpolate(t,!captureFilter);
         fgLog.presented(generated);if(fgLog.due()){uint32_t e=0,b=0,z=0;frameGen.readStats(&e,&b,&z);fgLog.report("gles",frameGen.width(),frameGen.height(),frameGen.canInterpolate(),e,b,z);}
+        const int windowWidth=sw,windowHeight=sh;std::tie(sw,sh)=beginOutput(sw,sh);
         auto rect=psxDisplayRect(sw,sh,frameGen.width(),frameGen.height(),outputAspect,outputStretch,outputInteger,outputWindow);
         glDisable(GL_SCISSOR_TEST);glViewport(0,0,sw,sh);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);glViewport(rect.x,sh-rect.y-rect.h,rect.w,rect.h);
-        frameGen.draw(generated?frameGen.output():frameGen.newest(),captureFilter);bindBuffers();glCheck();
+        frameGen.draw(generated?frameGen.output():frameGen.newest(),captureFilter);bindBuffers();glCheck();finishOutput(windowWidth,windowHeight);
         if(!swapWindow()){detachWindow();return false;}displayChanged=true;presented++;if(generated)generatedFrames++;return true;
     }
     void releaseSurface(JNIEnv* env){if(presentedSurface)env->DeleteWeakGlobalRef(presentedSurface);presentedSurface=nullptr;}
@@ -337,12 +346,64 @@ public:
     void fill(int color,int xy,int wh){current();flush();int x=xy&0x3f0,y=(uint32_t(xy)>>16)&511,w=((wh&1023)+15)&~15,h=(uint32_t(wh)>>16)&511;if(!w||!h)return;int value=((color&255)>>3)|(((color>>8)&255)>>3<<5)|(((color>>16)&255)>>3<<10);transfer(0,x,y,w,h,value,0,0,0);}
     void upload(const int* words,int n,int start,int x,int y,int w,int total,int mask){current();flush();int count=std::min(n*2,total-start);if(count<=0)return;dirtyDisplayRegion(x,y,w,(total+w-1)/w);streamCommands(commandBuffer,n*4,words);transfer(1,x,y,w,(count+w-1)/w,0,mask,start,count);}
     void copy(int from,int to,int wh,int mask){current();flush();int x=to&1023,y=(uint32_t(to)>>16)&511,sx=from&1023,sy=(uint32_t(from)>>16)&511,w=((wh-1)&1023)+1,h=(((uint32_t(wh)>>16)-1)&511)+1;RectList source,dest;split(source,sx,sy,w,h);split(dest,x,y,w,h);bool overlap=false;for(const auto& a:source)for(const auto& b:dest)overlap|=a.intersects(b);if(overlap&&(sx==x||sy==y)){transfer(3,x,y,w,h,sx,sy,mask,0);}else if(overlap){download();for(int row=0;row<h;row++)for(int col=0;col<w;col++){int at=((y+row)&511)*1024+((x+col)&1023);if(!(mask&2)||!(cpu[at]&32768))cpu[at]=cpu[((sy+row)&511)*1024+((sx+col)&1023)]|((mask&1)<<15);}uploadCpu(false);transferHd(4,x,y,w,h,0,0,0,0);}else transfer(2,x,y,w,h,sx,sy,mask,0);}
+    void hold(bool putBack){
+        current();flush();flushHd();
+        if(!heldRam||(hdTexture&&!heldHd)){
+            if(putBack)return;while(glGetError()!=GL_NO_ERROR){}
+            GLuint memory=heldRam;if(!memory)glGenBuffers(1,&memory);glBindBuffer(GL_COPY_WRITE_BUFFER,memory);glBufferData(GL_COPY_WRITE_BUFFER,sizeof(cpu),nullptr,GL_DYNAMIC_COPY);
+            if(hdTexture&&!heldHd){glGenTextures(1,&heldHd);glBindTexture(GL_TEXTURE_2D,heldHd);glTexStorage2D(GL_TEXTURE_2D,1,GL_R32UI,1024*scale,512*scale);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                std::string source=scaledShader(HD_READ_COPY_SHADER,scale);holdProgram=program(source.c_str());heldChanged.fill(~uint64_t(0));}
+            if(glGetError()!=GL_NO_ERROR){glDeleteBuffers(1,&memory);heldRam=0;throw std::runtime_error("Not enough graphics memory for runahead");}
+            heldRam=memory;
+        }
+        barrier();glBindBuffer(GL_COPY_READ_BUFFER,putBack?heldRam:ramBuffer);glBindBuffer(GL_COPY_WRITE_BUFFER,putBack?ramBuffer:heldRam);glCopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,0,sizeof(cpu));
+        if(heldHd){
+            // The compute path (no framebuffer fetch) does not note its tiles, so there the whole picture is copied.
+            if(!fastHd)heldChanged.fill(~uint64_t(0));
+            std::array<GLuint,64> rows{};Rect area{1023,511,0,0};
+            for(int row=0;row<32;row++){uint64_t copy=heldChanged[row];if(!copy)continue;rows[row*2]=GLuint(copy);rows[row*2+1]=GLuint(copy>>32);include(area,{__builtin_ctzll(copy)*16,row*16,(63-__builtin_clzll(copy))*16+15,row*16+15});}
+            if(area.valid()){
+                glUseProgram(holdProgram);glBindImageTexture(1,putBack?heldHd:hdTexture,0,GL_FALSE,0,GL_READ_ONLY,GL_R32UI);glBindImageTexture(2,putBack?hdTexture:heldHd,0,GL_FALSE,0,GL_WRITE_ONLY,GL_R32UI);
+                glUniform4i(glGetUniformLocation(holdProgram,"bounds"),area.x0,area.y0,area.x1,area.y1);glUniform2uiv(glGetUniformLocation(holdProgram,"tiles[0]"),32,rows.data());
+                glDispatchCompute(((area.x1-area.x0+1)*scale+7)/8,((area.y1-area.y0+1)*scale+7)/8,1);
+            }
+            // With deferred resolves the native copy lags the HD one; it goes back lagging by the same tiles.
+            if(putBack){for(int row=0;row<32;row++)hdReadDirtyTiles[row]|=heldChanged[row];nativeDirty=heldNativeDirty;nativeDirtyTiles=heldNativeTiles;}
+            else{heldNativeDirty=nativeDirty;heldNativeTiles=nativeDirtyTiles;}
+            heldChanged.fill(0);
+        }
+        barrier();bindBuffers();if(putBack){contentRevision++;displayChanged=true;softwareUploadKnown=false;}
+    }
     void setCounting(bool on){current();flush();resolveNative();countEnabled=on;fallbackPixels=0;uint32_t zero=0;updateBarrier();glBindBuffer(GL_SHADER_STORAGE_BUFFER,counterBuffer);glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,4,&zero);}
     i64 pixels(){current();flush();barrier();glBindBuffer(GL_SHADER_STORAGE_BUFFER,counterBuffer);auto* p=static_cast<uint32_t*>(glMapBufferRange(GL_SHADER_STORAGE_BUFFER,0,4,GL_MAP_READ_BIT));if(!p)throw std::runtime_error("Counter readback failed");uint32_t v=*p;glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);return fallbackPixels+v;}
-    std::pair<int,int> scanout(const int* state,bool nativeMovie=false){
+    void takeDownsample(){
+        auto next=Downsample::current(scale);if(next!=downsample){downsample=next;displayChanged=true;}
+        auto output=PsxOutputOptions::current();if(output!=outputOptions){outputOptions=output;windowSwapConfigured=false;displayChanged=true;}
+    }
+    /** Start the picture for a w x h window and return its size before turning; finishOutput() puts it on the window. */
+    std::pair<int,int> beginOutput(int w,int h){
+        outputOptions.layout(w,h);if(!outputOptions.turns)return {w,h};
+        if(turnTexture&&(turnWidth!=w||turnHeight!=h)){glDeleteTextures(1,&turnTexture);turnTexture=0;}
+        if(!turnTexture){glGenTextures(1,&turnTexture);glBindTexture(GL_TEXTURE_2D,turnTexture);glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,w,h);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);turnWidth=w;turnHeight=h;}
+        if(!turnFramebuffer)glGenFramebuffers(1,&turnFramebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER,turnFramebuffer);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,turnTexture,0);
+        if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){glBindFramebuffer(GL_FRAMEBUFFER,0);throw std::runtime_error("Rotated output framebuffer unavailable");}
+        return {w,h};
+    }
+    void finishOutput(int windowWidth,int windowHeight){
+        if(!outputOptions.turns)return;
+        if(!turnProgram)turnProgram=program(nullptr,TURN_VERTEX,TURN_FRAGMENT);
+        glBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,windowWidth,windowHeight);glUseProgram(turnProgram);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,turnTexture);glUniform1i(glGetUniformLocation(turnProgram,"picture"),0);glUniform1i(glGetUniformLocation(turnProgram,"turns"),outputOptions.turns);
+        glBindVertexArray(vao);glDrawArrays(GL_TRIANGLES,0,3);bindBuffers();glCheck();
+    }
+    /** Whether the display pass reads the HD image itself; downsampling averages into frameTexture first. */
+    bool drawsHd(bool nativeMovie)const{return enhanced()&&!nativeMovie&&downsample.mode==Downsample::OFF;}
+    std::pair<int,int> scanout(const int* state,bool nativeMovie=false){return scanout(state,nativeMovie,downsample);}
+    std::pair<int,int> scanout(const int* state,bool nativeMovie,const Downsample& reduce){
         scanouts++;
         flushHd();if(scale>1&&(state[0]&0x200000))resolveNative();int status=state[0],divider=(status&0x10000)?7:((status>>17)&3)==0?10:((status>>17)&3)==1?8:((status>>17)&3)==2?5:4,width=std::clamp((state[4]-state[3])/divider,1,1024),height=std::clamp((state[6]-state[5])*((status&0x480000)==0x480000?2:1),1,512);
-        const int sampleScale=nativeMovie?1:scale;const bool enhancedScan=enhanced()&&!nativeMovie;width*=sampleScale;height*=sampleScale;GLuint scan=enhancedScan?hdScanoutProgram:scanoutProgram;bindBuffers();glUseProgram(scan);glBindImageTexture(0,frameTexture,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);glUniform4i((enhancedScan?hdScanoutProgramUniforms:scanoutProgramUniforms).display,state[1],state[2],width,height);glUniform1i((enhancedScan?hdScanoutProgramUniforms:scanoutProgramUniforms).status,status);glDispatchCompute((width+7)/8,(height+7)/8,1);glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT);
+        const int sampleScale=nativeMovie?1:reduce.outputScale(scale);const bool enhancedScan=enhanced()&&!nativeMovie;width*=sampleScale;height*=sampleScale;GLuint scan=enhancedScan?hdScanoutProgram:scanoutProgram;bindBuffers();glUseProgram(scan);glBindImageTexture(0,frameTexture,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);glUniform4i((enhancedScan?hdScanoutProgramUniforms:scanoutProgramUniforms).display,state[1],state[2],width,height);glUniform1i((enhancedScan?hdScanoutProgramUniforms:scanoutProgramUniforms).status,status);if(enhancedScan)glUniform4i(hdScanoutProgramUniforms.data,reduce.mode,reduce.target,0,0);glDispatchCompute((width+7)/8,(height+7)/8,1);glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT);
         return{width,height};
     }
     std::pair<int,int> enhancedDimensions(const int* state){int status=state[0],divider=(status&0x10000)?7:((status>>17)&3)==0?10:((status>>17)&3)==1?8:((status>>17)&3)==2?5:4;return{std::clamp((state[4]-state[3])/divider,1,1024)*scale,std::clamp((state[6]-state[5])*((status&0x480000)==0x480000?2:1),1,512)*scale};}
@@ -350,7 +411,8 @@ public:
     void resolve(const int* state,int w,int h){
         current();flush();flushHd();
         auto nativeSize=enhancedDimensions(state);bool nativeMovie=(state[0]&0x200000)!=0;
-        if(scale==1||(nativeMovie&&w==nativeSize.first/scale&&h==nativeSize.second/scale)){
+        const int finished=downsample.outputScale(scale);bool reduced=!nativeMovie&&downsample.mode!=Downsample::OFF&&w==nativeSize.first/scale*finished&&h==nativeSize.second/scale*finished;
+        if(scale==1||reduced||(nativeMovie&&w==nativeSize.first/scale&&h==nativeSize.second/scale)){
             auto native=scanout(state,nativeMovie);if(native.first!=w||native.second!=h)throw std::runtime_error("Native shader input dimensions changed");
             if(!resolveFramebuffer)glGenFramebuffers(1,&resolveFramebuffer);glBindFramebuffer(GL_FRAMEBUFFER,resolveFramebuffer);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frameTexture,0);
             if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("Native shader input framebuffer unavailable");
@@ -361,7 +423,7 @@ public:
     }
     bool renderShared(const int* state,int w,int h,bool cpu,bool asynchronous){NativeTiming::Scope measured(timing,NativeTiming::GPU_SCANOUT);
         current();flush();flushHd();if(!activeShared->ensure(display,w,h,cpu))return false;GpuStageTimer::Scope gpuTime(gpuTimer,GpuStageTimer::OUTPUT);
-        if(scale==1||(state[0]&0x200000)!=0){
+        if(scale==1||(state[0]&0x200000)!=0||downsample.mode!=Downsample::OFF){
             auto native=scanout(state,(state[0]&0x200000)!=0);
             if(!resolveFramebuffer)glGenFramebuffers(1,&resolveFramebuffer);glBindFramebuffer(GL_READ_FRAMEBUFFER,resolveFramebuffer);glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frameTexture,0);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER,activeShared->framebuffer);glBlitFramebuffer(0,0,native.first,native.second,0,0,w,h,GL_COLOR_BUFFER_BIT,state[7]?GL_LINEAR:GL_NEAREST);glBindFramebuffer(GL_FRAMEBUFFER,0);
@@ -372,7 +434,8 @@ public:
         if(sharedReadyFd<0){NativeTiming::Scope measured(timing,NativeTiming::GL_PRODUCER);glFinish();}return true;
     }
     bool presentResolved(JNIEnv* env,jobject surface,const int* state,jlong vulkan){
-        ANativeWindow* target=ANativeWindow_fromSurface(env,surface);if(!target)return false;int sw=ANativeWindow_getWidth(target),sh=ANativeWindow_getHeight(target);auto dimensions=enhancedDimensions(state);auto rect=psxDisplayRect(sw,sh,dimensions.first,dimensions.second,outputAspect,outputStretch,outputInteger,outputWindow);bool nativeMovie=(state[0]&0x200000)!=0;int w=(scale==1||nativeMovie)&&vulkan?dimensions.first/scale:rect.w,h=(scale==1||nativeMovie)&&vulkan?dimensions.second/scale:rect.h;if(w<1||h<1){ANativeWindow_release(target);throw std::runtime_error("HD target surface has no dimensions");}
+        takeDownsample();
+        ANativeWindow* target=ANativeWindow_fromSurface(env,surface);if(!target)return false;int sw=ANativeWindow_getWidth(target),sh=ANativeWindow_getHeight(target);auto dimensions=enhancedDimensions(state);int layoutWidth=sw,layoutHeight=sh;outputOptions.layout(layoutWidth,layoutHeight);auto rect=psxDisplayRect(layoutWidth,layoutHeight,dimensions.first,dimensions.second,outputAspect,outputStretch,outputInteger,outputWindow);bool nativeMovie=(state[0]&0x200000)!=0;const bool finishedSize=vulkan&&(scale==1||nativeMovie||downsample.mode!=Downsample::OFF);const int finished=nativeMovie?1:downsample.outputScale(scale);int w=finishedSize?dimensions.first/scale*finished:rect.w,h=finishedSize?dimensions.second/scale*finished:rect.h;if(w<1||h<1){ANativeWindow_release(target);throw std::runtime_error("HD target surface has no dimensions");}
         if(unchanged(env,surface,target,state,sw,sh)&&(!vulkan||!psxVulkanNeedsPresent(vulkan))){reusedFrames++;ANativeWindow_release(target);return true;}
         ANativeWindow* identity=target;
         sharedFlip=!sharedFlip;activeShared=sharedFlip?&sharedOutput:&sharedOutputNext;bool shared=(!vulkan||psxVulkanSharedSupported(vulkan))&&renderShared(state,w,h,!vulkan,vulkan&&psxVulkanSharedAsyncSupported(vulkan));
@@ -384,24 +447,25 @@ public:
         auto* out=static_cast<uint32_t*>(buffer.bits);for(int y=0;y<buffer.height;y++){auto* row=out+size_t(y)*buffer.stride;if(y<top||y>=top+h)std::fill_n(row,buffer.width,0xff000000u);else{std::fill_n(row,left,0xff000000u);std::memcpy(row+left,pixels+size_t(y-top)*stride,size_t(w)*4);std::fill_n(row+left+w,buffer.width-left-w,0xff000000u);}}
         ANativeWindow_unlockAndPost(softwareWindow);remember(env,surface,identity,state,sw,sh);presented++;if(shared)sharedFrames++;return true;
     }
-    jintArray capture(JNIEnv* env,const int* state){current();flush();auto [w,h]=scanout(state);GLuint fbo=0;glGenFramebuffers(1,&fbo);glBindFramebuffer(GL_FRAMEBUFFER,fbo);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frameTexture,0);if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){glBindFramebuffer(GL_FRAMEBUFFER,0);glDeleteFramebuffers(1,&fbo);throw std::runtime_error("Scanout framebuffer incomplete");}std::vector<uint32_t> rgba(w*h);glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());glBindFramebuffer(GL_FRAMEBUFFER,0);glDeleteFramebuffers(1,&fbo);glCheck();std::vector<jint> argb(w*h);for(size_t i=0;i<rgba.size();i++){uint32_t v=rgba[i];argb[i]=int32_t((v&0xff00ff00u)|((v&255)<<16)|((v>>16)&255));}jintArray result=env->NewIntArray(w*h);if(result)env->SetIntArrayRegion(result,0,w*h,argb.data());return result;}
+    jintArray capture(JNIEnv* env,const int* state){current();flush();auto [w,h]=scanout(state,false,Downsample{});GLuint fbo=0;glGenFramebuffers(1,&fbo);glBindFramebuffer(GL_FRAMEBUFFER,fbo);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frameTexture,0);if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){glBindFramebuffer(GL_FRAMEBUFFER,0);glDeleteFramebuffers(1,&fbo);throw std::runtime_error("Scanout framebuffer incomplete");}std::vector<uint32_t> rgba(w*h);glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());glBindFramebuffer(GL_FRAMEBUFFER,0);glDeleteFramebuffers(1,&fbo);glCheck();std::vector<jint> argb(w*h);for(size_t i=0;i<rgba.size();i++){uint32_t v=rgba[i];argb[i]=int32_t((v&0xff00ff00u)|((v&255)<<16)|((v>>16)&255));}jintArray result=env->NewIntArray(w*h);if(result)env->SetIntArrayRegion(result,0,w*h,argb.data());return result;}
     void setOutputVsync(bool enabled){if(outputVsync!=enabled){outputVsync=enabled;windowSwapConfigured=false;}}
     void detachPresentation(){detachWindow();displayChanged=true;}
     bool beginWindow(JNIEnv* env,jobject surface){current();flush();NativeTiming::Scope measured(timing,NativeTiming::GL_WINDOW);ANativeWindow* requested=ANativeWindow_fromSurface(env,surface);if(!requested)return false;if(requested!=window){detachWindow();window=requested;EGLint format=0;eglGetConfigAttrib(display,config,EGL_NATIVE_VISUAL_ID,&format);ANativeWindow_setBuffersGeometry(window,0,0,format);windowSurface=eglCreateWindowSurface(display,config,window,nullptr);if(windowSurface==EGL_NO_SURFACE){detachWindow();return false;}}else ANativeWindow_release(requested);
-        if((eglGetCurrentSurface(EGL_DRAW)!=windowSurface||eglGetCurrentSurface(EGL_READ)!=windowSurface)&&!eglMakeCurrent(display,windowSurface,windowSurface,context)){detachWindow();return false;}if(!windowSwapConfigured){eglSwapInterval(display,outputVsync?1:0);windowSwapConfigured=true;}
+        if((eglGetCurrentSurface(EGL_DRAW)!=windowSurface||eglGetCurrentSurface(EGL_READ)!=windowSurface)&&!eglMakeCurrent(display,windowSurface,windowSurface,context)){detachWindow();return false;}if(!windowSwapConfigured){eglSwapInterval(display,outputVsync||outputOptions.vsync?1:0);windowSwapConfigured=true;}
 return true;}
     bool swapWindow(){NativeTiming::Scope measured(timing,NativeTiming::GL_SWAP);return eglSwapBuffers(display,windowSurface);}
     bool presentBlack(JNIEnv* env,jobject surface){if(!beginWindow(env,surface))return false;EGLint w=0,h=0;eglQuerySurface(display,windowSurface,EGL_WIDTH,&w);eglQuerySurface(display,windowSurface,EGL_HEIGHT,&h);glDisable(GL_SCISSOR_TEST);glViewport(0,0,w,h);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);if(!swapWindow()){detachWindow();return false;}displayChanged=true;presented++;return true;}
-    bool present(JNIEnv* env,jobject surface,const int* state){NativeTiming::Scope measured(timing,NativeTiming::GLES_PRESENT);if(!beginWindow(env,surface))return false;
-        if(captureMode){flushHd();bool movie=(state[0]&0x200000)!=0;std::pair<int,int> captureSize;if(enhanced()&&!movie)captureSize=enhancedDimensions(state);else captureSize=scanout(state,movie);
+    bool present(JNIEnv* env,jobject surface,const int* state){NativeTiming::Scope measured(timing,NativeTiming::GLES_PRESENT);takeDownsample();if(!beginWindow(env,surface))return false;
+        if(captureMode){flushHd();bool movie=(state[0]&0x200000)!=0;std::pair<int,int> captureSize;if(drawsHd(movie))captureSize=enhancedDimensions(state);else captureSize=scanout(state,movie);
             try{frameGen.init();frameGen.resize(captureSize.first,captureSize.second);}catch(const std::exception& error){frameGenError=error.what();frameGen.release();captureMode=0;captureFailed=true;}
             if(captureMode){if(captureReset)frameGen.reset();captureReset=false;frameGen.beginCapture();
-                if(enhanced()&&!movie)drawEnhanced(state,true);else{glUseProgram(presentProgram);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,frameTexture);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);glUniform1i(presentProgramUniforms.frameTexture,0);glUniform2f(presentProgramUniforms.dimensions,float(captureSize.first),float(captureSize.second));glBindVertexArray(vao);glDrawArrays(GL_TRIANGLES,0,3);}
+                if(drawsHd(movie))drawEnhanced(state,true);else{glUseProgram(presentProgram);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,frameTexture);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);glUniform1i(presentProgramUniforms.frameTexture,0);glUniform2f(presentProgramUniforms.dimensions,float(captureSize.first),float(captureSize.second));glBindVertexArray(vao);glDrawArrays(GL_TRIANGLES,0,3);}
                 frameGen.endCapture(captureMode==2);fgLog.captured(captureMode==2);bindBuffers();glCheck();captureMode=0;captureFilter=state[7]!=0;displayChanged=true;return true;}}
         EGLint sw=0,sh=0;eglQuerySurface(display,windowSurface,EGL_WIDTH,&sw);eglQuerySurface(display,windowSurface,EGL_HEIGHT,&sh);if(unchanged(env,surface,window,state,sw,sh)){reusedFrames++;return true;}
         flushHd();GpuStageTimer::Scope gpuTime(gpuTimer,GpuStageTimer::OUTPUT);
-        bool nativeMovie=(state[0]&0x200000)!=0;std::pair<int,int> size;if(enhanced()&&!nativeMovie){flushHd();size=enhancedDimensions(state);}else size=scanout(state,nativeMovie);auto [width,height]=size;
-        auto rect=psxDisplayRect(sw,sh,width,height,outputAspect,outputStretch,outputInteger,outputWindow);int dw=rect.w,dh=rect.h;glViewport(0,0,sw,sh);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);glViewport(rect.x,sh-rect.y-dh,dw,dh);if(enhanced()&&!nativeMovie)drawEnhanced(state,true);else{glUseProgram(presentProgram);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,frameTexture);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,state[7]?GL_LINEAR:GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,state[7]?GL_LINEAR:GL_NEAREST);glUniform1i(presentProgramUniforms.frameTexture,0);glUniform2f(presentProgramUniforms.dimensions,float(width),float(height));glBindVertexArray(vao);glDrawArrays(GL_TRIANGLES,0,3);}glCheck();if(!swapWindow()){detachWindow();return false;}remember(env,surface,window,state,sw,sh);presented++;if(nativeMovie)nativeMovies++;limitFrames();return true;
+        bool nativeMovie=(state[0]&0x200000)!=0;std::pair<int,int> size;if(drawsHd(nativeMovie)){flushHd();size=enhancedDimensions(state);}else size=scanout(state,nativeMovie);auto [width,height]=size;
+        const int windowWidth=sw,windowHeight=sh;std::tie(sw,sh)=beginOutput(sw,sh);
+        auto rect=psxDisplayRect(sw,sh,width,height,outputAspect,outputStretch,outputInteger,outputWindow);int dw=rect.w,dh=rect.h;glViewport(0,0,sw,sh);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);glViewport(rect.x,sh-rect.y-dh,dw,dh);if(drawsHd(nativeMovie))drawEnhanced(state,true);else{glUseProgram(presentProgram);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,frameTexture);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,state[7]?GL_LINEAR:GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,state[7]?GL_LINEAR:GL_NEAREST);glUniform1i(presentProgramUniforms.frameTexture,0);glUniform2f(presentProgramUniforms.dimensions,float(width),float(height));glBindVertexArray(vao);glDrawArrays(GL_TRIANGLES,0,3);}glCheck();finishOutput(windowWidth,windowHeight);if(!swapWindow()){detachWindow();return false;}remember(env,surface,window,state,windowWidth,windowHeight);presented++;if(nativeMovie)nativeMovies++;limitFrames();return true;
     }
 };
 void failure(JNIEnv* env,const std::exception& e){env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());}
@@ -414,11 +478,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_psxlab_core_HardwareRasterizer_fra
 extern "C" JNIEXPORT jlong JNICALL Java_dev_psxlab_core_HardwareRasterizer_create(JNIEnv* env,jclass,jint scale){try{return reinterpret_cast<jlong>(new HardwareGpu(scale));}catch(const std::exception& e){failure(env,e);return 0;}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_destroy(JNIEnv* env,jclass,jlong handle){gpu(handle)->releaseSurface(env);delete gpu(handle);}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_verifyComputePathNative(JNIEnv* env,jclass,jlong handle){try{gpu(handle)->verifyComputePath();}catch(const std::exception& e){failure(env,e);}}
-extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_batchNative(JNIEnv* env,jclass,jlong handle,jintArray data){try{int n=env->GetArrayLength(data);if(n<=0||n>2048)throw std::runtime_error("Invalid GPU batch length");int words[2048];env->GetIntArrayRegion(data,0,n,words);if(!env->ExceptionCheck())gpu(handle)->batch(words,n);}catch(const std::exception& e){failure(env,e);}}
+extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_batchNative(JNIEnv* env,jclass,jlong handle,jintArray data,jintArray precision){try{int n=env->GetArrayLength(data);if(n<=0||n>2048)throw std::runtime_error("Invalid GPU batch length");int words[2048];env->GetIntArrayRegion(data,0,n,words);int corners[256],known=precision?std::min<int>(256,env->GetArrayLength(precision)):0;if(known)env->GetIntArrayRegion(precision,0,known,corners);if(!env->ExceptionCheck())gpu(handle)->batch(words,n,corners,known);}catch(const std::exception& e){failure(env,e);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_readNative(JNIEnv* env,jclass,jlong handle,jintArray out){try{if(env->GetArrayLength(out)!=524288)throw std::runtime_error("Invalid VRAM readback size");gpu(handle)->readToJava(env,out);}catch(const std::exception& e){failure(env,e);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_setNative(JNIEnv* env,jclass,jlong handle,jintArray in){try{if(env->GetArrayLength(in)!=524288)throw std::runtime_error("Invalid VRAM upload size");gpu(handle)->setFromJava(env,in);}catch(const std::exception& e){failure(env,e);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_setDisplayNative(JNIEnv* env,jclass,jlong h,jintArray in,jintArray state,jlong revision){try{if(env->GetArrayLength(in)!=524288||env->GetArrayLength(state)!=8)throw std::runtime_error("Invalid software display upload");int values[8];env->GetIntArrayRegion(state,0,8,values);if(!env->ExceptionCheck())gpu(h)->setDisplayFromJava(env,in,values,revision);}catch(const std::exception& e){failure(env,e);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_fillNative(JNIEnv* env,jclass,jlong h,jint c,jint xy,jint wh){try{gpu(h)->fill(c,xy,wh);}catch(const std::exception& e){failure(env,e);}}
+extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_holdNative(JNIEnv* env,jclass,jlong h,jboolean putBack){try{gpu(h)->hold(putBack);}catch(const std::exception& e){failure(env,e);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_copyNative(JNIEnv* env,jclass,jlong h,jint a,jint b,jint wh,jint mask){try{gpu(h)->copy(a,b,wh,mask);}catch(const std::exception& e){failure(env,e);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_uploadNative(JNIEnv* env,jclass,jlong h,jintArray input,jint start,jint x,jint y,jint w,jint total,jint mask){try{int n=env->GetArrayLength(input);if(n<1||n>512||w<1||w>1024||start<0||start>=total)throw std::runtime_error("Invalid GPU upload");int words[512];env->GetIntArrayRegion(input,0,n,words);if(!env->ExceptionCheck())gpu(h)->upload(words,n,start,x,y,w,total,mask);}catch(const std::exception& e){failure(env,e);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_countNative(JNIEnv* env,jclass,jlong h,jboolean enabled){try{gpu(h)->setCounting(enabled);}catch(const std::exception& e){failure(env,e);}}
@@ -433,6 +498,9 @@ extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_statsN
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_psxlab_core_HardwareRasterizer_presentResolvedNative(JNIEnv* env,jclass,jlong h,jobject surface,jintArray state,jlong vk){try{if(env->GetArrayLength(state)!=8)throw std::runtime_error("Invalid HD display state");int values[8];env->GetIntArrayRegion(state,0,8,values);return !env->ExceptionCheck()&&gpu(h)->presentResolved(env,surface,values,vk);}catch(const std::exception& e){failure(env,e);return false;}}
 
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_configureWindowNative(JNIEnv*,jclass,jlong h,jfloat x,jfloat y,jfloat w,jfloat height){gpu(h)->configureWindow(x,y,w,height);}
+extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_configureTextureFilterNative(JNIEnv*,jclass,jint mode){psxTextureFilter.store(mode<0||mode>2?0:mode);}
+extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_configureOutputNative(JNIEnv*,jclass,jint turns,jboolean vsync){psxConfigureOutput(turns,vsync);}
+extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_configureDownsampleNative(JNIEnv*,jclass,jint mode,jint target){psxConfigureDownsample(mode,target);}
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_configureDisplayNative(JNIEnv*,jclass,jlong h,jfloat aspect,jboolean stretch,jboolean integerScale){gpu(h)->configureDisplay(aspect,stretch,integerScale);}
 
 extern "C" JNIEXPORT void JNICALL Java_dev_psxlab_core_HardwareRasterizer_setVsyncNative(JNIEnv*,jclass,jlong h,jboolean enabled){gpu(h)->setOutputVsync(enabled);}
